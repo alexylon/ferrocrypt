@@ -583,7 +583,6 @@ mod tests {
     use crate::key::limits::KeyReadLimits;
     use crate::key::private::seal_private_key;
     use crate::passphrase::Passphrase;
-    use chacha20poly1305::aead::OsRng;
     use std::fs;
 
     /// FORMAT.md §8 mandates that native X25519 readers compute
@@ -599,15 +598,13 @@ mod tests {
         let path = tmp.path().join("private.key");
         let pass = Passphrase::new("pw");
 
-        let secret = StaticSecret::random_from_rng(OsRng);
-        let secret_material = secret.to_bytes();
-        let other_secret = StaticSecret::random_from_rng(OsRng);
-        let wrong_public = PublicKey::from(&other_secret);
+        let (secret_material, _) = keypair();
+        let (_, wrong_public) = keypair();
 
         let bytes = seal_private_key(
             &secret_material,
             TYPE_NAME,
-            wrong_public.as_bytes(),
+            &wrong_public,
             &[],
             &pass,
             &KdfParams::test_fast_default(),
@@ -895,9 +892,8 @@ mod tests {
     }
 
     fn keypair() -> ([u8; PRIVATE_KEY_SIZE], [u8; PUBLIC_KEY_SIZE]) {
-        let secret = StaticSecret::random_from_rng(OsRng);
-        let public = PublicKey::from(&secret);
-        (secret.to_bytes(), *public.as_bytes())
+        let (secret, public) = generate_keypair().unwrap();
+        (*secret, public)
     }
 
     #[test]

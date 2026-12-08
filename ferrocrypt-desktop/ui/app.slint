@@ -123,7 +123,7 @@ global Theme {
     // whatever the label says.
     out property <length> strength-label-w: 40px;
     out property <length> window-w: 450px;
-    out property <length> window-h: 700px;
+    out property <length> window-h: 720px;
 
     // The app's own window frame, drawn where the system draws none
     out property <length> title-bar-h: 35px;
@@ -134,8 +134,8 @@ global Theme {
 // ---------------------------------------------------------------------------
 // Reusable: space above a form section
 // ---------------------------------------------------------------------------
-// Its height is `gap`. It can shrink to `least` when the form needs more
-// height than the fixed window has, as Create key pair does.
+// Its height is `gap`. It can shrink to `least` if a form needs more height
+// than the fixed window has, so the buttons stay inside the window.
 component FieldGap inherits Rectangle {
     in property <length> gap: Theme.field-gap;
     in property <length> least: Theme.gap-md;

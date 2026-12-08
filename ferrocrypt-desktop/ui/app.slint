@@ -294,6 +294,19 @@ component Choice inherits Pressable {
 }
 
 // ---------------------------------------------------------------------------
+// Reusable: one choice of a segmented control that sets a value
+// ---------------------------------------------------------------------------
+// It changes no part of the form, so assistive technology hears it as a radio
+// button rather than a tab.
+component ValueChoice inherits Choice {
+    accessible-role: radio-button;
+    accessible-item-selectable: false;
+    accessible-item-selected: false;
+    accessible-checkable: true;
+    accessible-checked: root.active;
+}
+
+// ---------------------------------------------------------------------------
 // Reusable: password input
 // ---------------------------------------------------------------------------
 // Masked text never leaves this input: copy and cut do nothing, and where a
@@ -492,6 +505,8 @@ export component AppWindow inherits Window {
     in-out property <string> chosen-private-key-path;
     in-out property <string> keygen-output-dir;
     in-out property <string> keygen-output-dir-display;
+    // Create key pair makes a post-quantum key pair rather than an X25519 one.
+    in-out property <bool> post-quantum: false;
     in-out property <string> status-ok;
     in-out property <string> status-err;
     in-out property <bool> hide-password: true;
@@ -1046,6 +1061,69 @@ export component AppWindow inherits Window {
                                     stroke: fp-copied ? Theme.success : Theme.text-dim;
                                     stroke-width: Theme.icon-stroke;
                                     animate stroke { duration: Theme.dur-slow; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ═══════════ KEY TYPE (GK only) ═══════════
+            // The label sits beside the choice rather than above it, so Create
+            // key pair still fits the window.
+            if mode == Mode.keygen: VerticalLayout {
+                spacing: 0px;
+                FieldGap { }
+
+                HorizontalLayout {
+                    spacing: Theme.gap-md;
+
+                    Text {
+                        text: "Key type";
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-body;
+                        vertical-alignment: center;
+                        horizontal-stretch: 0;
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: Theme.ctl-height;
+                        border-radius: Theme.radius-md;
+                        background: Theme.surface;
+                        border-width: Theme.hairline;
+                        border-color: Theme.border;
+                        accessible-role: radio-group;
+                        accessible-label: "Key type";
+
+                        HorizontalLayout {
+                            padding: Theme.gap-2xs;
+                            spacing: Theme.gap-2xs;
+
+                            x25519-choice := ValueChoice {
+                                label: "Standard";
+                                accessible-label: "Standard (X25519)";
+                                active: !post-quantum;
+                                enabled: !is-working;
+                                border-radius: Theme.radius-sm;
+                                chosen => {
+                                    root.post-quantum = false;
+                                }
+                            }
+
+                            Rectangle {
+                                width: Theme.hairline;
+                                background: Theme.border;
+                            }
+
+                            post-quantum-choice := ValueChoice {
+                                label: "Post-quantum";
+                                accessible-label: "Post-quantum (X25519 and ML-KEM-768)";
+                                active: post-quantum;
+                                enabled: !is-working;
+                                border-radius: Theme.radius-sm;
+                                chosen => {
+                                    root.post-quantum = true;
                                 }
                             }
                         }

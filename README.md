@@ -288,7 +288,8 @@ Select a file or folder, choose the destination, and use one of the two tabs:
 
 - **Password:** encrypt and decrypt with a password.
 - **Key pair:** encrypt with a public key or decrypt with a private key and its
-  password. **Create key pair** generates keys within the app.
+  password. **Create key pair** generates keys within the app; its **Key type**
+  is **Standard** (X25519) or **Post-quantum** (X25519 and ML-KEM-768).
 
 Selecting an encrypted file switches to the appropriate decryption mode. For
 encryption, the app suggests an output filename; **Choose** beside the output

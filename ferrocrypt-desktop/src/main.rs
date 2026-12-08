@@ -5,10 +5,10 @@ slint::include_modules!();
 
 use ferrocrypt::Passphrase;
 use ferrocrypt::{
-    CryptoError, Decryptor, Encryptor, KdfLimit, KdfParams, KeyPairGenerator, PRIVATE_KEY_FILENAME,
-    PUBLIC_KEY_FILENAME, PrivateKey, ProgressEvent, PublicKey, UnauthenticatedRecipientMode,
-    default_encrypted_filename, escape_path_for_display, generate_key_pair, probe_recipient_mode,
-    validate_private_key_file,
+    CryptoError, Decryptor, Encryptor, KdfLimit, KdfParams, KeyPairGenerator, KeyType,
+    PRIVATE_KEY_FILENAME, PUBLIC_KEY_FILENAME, PrivateKey, ProgressEvent, PublicKey,
+    UnauthenticatedRecipientMode, default_encrypted_filename, escape_path_for_display,
+    probe_recipient_mode, validate_private_key_file,
 };
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 use std::future::Future;
@@ -163,6 +163,8 @@ struct Operation<'a> {
     /// is fixed by the input file) or on recipient encrypt (no Argon2id). Tests
     /// pass fast parameters here; production passes `None`.
     kdf_params: Option<KdfParams>,
+    /// Kind of key pair the key-generation mode makes; other modes ignore it.
+    key_type: KeyType,
 }
 
 /// Decrypt acceptance envelope for the GUI. Memory stays at the
@@ -195,6 +197,7 @@ fn run_operation(
         key_path,
         public_key,
         kdf_params,
+        key_type,
     } = op;
     match mode {
         MODE_PASSPHRASE_ENCRYPT => {
@@ -255,13 +258,14 @@ fn run_operation(
             Err(e) => Err(e),
         },
         MODE_KEYGEN => {
-            let outcome = match kdf_params {
-                Some(params) => KeyPairGenerator::with_passphrase(passphrase)
-                    .kdf_params(params)
-                    .write(output_dir, on_event),
-                None => generate_key_pair(output_dir, passphrase, on_event),
-            };
-            outcome.map(|o| o.public_key_path)
+            let mut generator = KeyPairGenerator::with_passphrase(passphrase).key_type(key_type);
+            if let Some(params) = kdf_params {
+                generator = generator.kdf_params(params);
+            }
+
+            generator
+                .write(output_dir, on_event)
+                .map(|o| o.public_key_path)
         }
         _ => unreachable!(),
     }
@@ -525,6 +529,7 @@ fn main() {
             let pwd = Passphrase::new(app.get_password().to_string());
             let keypath = app.get_key_path().to_string();
             let keygen_outdir = app.get_keygen_output_dir().to_string();
+            let key_type = chosen_key_type(&app);
             // Snapshot the key resolved when the user selected it, so the
             // operation encrypts to the key whose fingerprint is on screen.
             let public_key = take_selected_public_key(&selected_public_key);
@@ -591,6 +596,7 @@ fn main() {
                             key_path: Path::new(&keypath),
                             public_key,
                             kdf_params: None,
+                            key_type,
                         },
                         pwd,
                         &on_event,
@@ -903,9 +909,11 @@ fn compute_conflict_warning(
 }
 
 /// Resets the whole form, keys included, as the Reset button does. The
-/// retained recipient key goes with its fingerprint.
+/// retained recipient key goes with its fingerprint, and the key type goes
+/// back to X25519.
 fn clear_fields(app: &AppWindow, selected_public_key: &SelectedPublicKey) {
     clear_all_but_key(app);
+    app.set_post_quantum(false);
     choose_public_key(app, "", selected_public_key);
     app.set_chosen_private_key_path(Default::default());
     app.set_mode(snap_back_mode(app.get_mode()));
@@ -1013,6 +1021,15 @@ fn clear_all_but_key(app: &AppWindow) {
     app.set_status_err(empty);
     app.set_hide_password(true);
     app.set_password_strength(password_scorer::PW_EMPTY);
+}
+
+/// The kind of key pair Create key pair makes, as the form chooses it.
+fn chosen_key_type(app: &AppWindow) -> KeyType {
+    if app.get_post_quantum() {
+        KeyType::X25519MlKem768
+    } else {
+        KeyType::X25519
+    }
 }
 
 fn public_key_path(dir: &str) -> PathBuf {
@@ -1291,6 +1308,7 @@ mod tests {
                     key_path: key,
                     public_key,
                     kdf_params: Some(fast_kdf_params()),
+                    key_type: KeyType::X25519,
                 },
                 Passphrase::new(pass),
                 &noop,
@@ -1347,6 +1365,80 @@ mod tests {
             matches!(&e2, CryptoError::InvalidInput(m) if m.contains("sealed with a password")),
             "unexpected error: {e2:?}"
         );
+    }
+
+    /// Key generation makes the kind of key pair it is given, and each kind
+    /// works both ways: a file encrypted to the public key decrypts with the
+    /// private key.
+    #[test]
+    fn keygen_makes_the_chosen_key_type() {
+        let noop = |_: &ProgressEvent| {};
+        let pass = "desktop-key-type-passphrase";
+        let dir = fs_matrix_tempdir().expect("tempdir");
+        let root = dir.path();
+        let payload: &[u8] = b"sealed for the chosen key type";
+        let input = root.join("secret.txt");
+        fs::write(&input, payload).unwrap();
+        let no_path = Path::new("");
+
+        let run = |mode: i32,
+                   src: &Path,
+                   out: &Path,
+                   key: &Path,
+                   public_key: Option<PublicKey>,
+                   key_type: KeyType| {
+            fs::create_dir_all(out).unwrap();
+            run_operation(
+                Operation {
+                    mode,
+                    input: src,
+                    output_dir: out,
+                    save_as: None,
+                    key_path: key,
+                    public_key,
+                    kdf_params: Some(fast_kdf_params()),
+                    key_type,
+                },
+                Passphrase::new(pass),
+                &noop,
+            )
+        };
+
+        for (name, key_type) in [
+            ("x25519", KeyType::X25519),
+            ("post_quantum", KeyType::X25519MlKem768),
+        ] {
+            let case = root.join(name);
+            let keys = case.join("keys");
+            let pub_key =
+                run(MODE_KEYGEN, no_path, &keys, no_path, None, key_type).expect("keygen");
+            let public_key = PublicKey::from_key_file(&pub_key).expect("read the public key");
+            assert_eq!(public_key.key_type(), key_type, "{name}: wrong key type");
+
+            let fcr = run(
+                MODE_RECIPIENT_ENCRYPT,
+                &input,
+                &case.join("encrypted"),
+                no_path,
+                Some(public_key),
+                KeyType::X25519,
+            )
+            .expect("recipient encrypt");
+            let plain = run(
+                MODE_RECIPIENT_DECRYPT,
+                &fcr,
+                &case.join("decrypted"),
+                &keys.join(PRIVATE_KEY_FILENAME),
+                None,
+                KeyType::X25519,
+            )
+            .expect("recipient decrypt");
+            assert_eq!(
+                fs::read(&plain).unwrap(),
+                payload,
+                "{name}: wrong plaintext"
+            );
+        }
     }
 
     /// The GUI decrypt envelope equals what earlier releases accepted
@@ -1424,6 +1516,7 @@ mod tests {
                     key_path: key,
                     public_key,
                     kdf_params: Some(fast_kdf_params()),
+                    key_type: KeyType::X25519,
                 },
                 Passphrase::new(pass),
                 &noop,
@@ -1519,6 +1612,7 @@ mod tests {
                     key_path: key,
                     public_key,
                     kdf_params: Some(fast_kdf_params()),
+                    key_type: KeyType::X25519,
                 },
                 Passphrase::new(pass),
                 &noop,
@@ -1590,6 +1684,7 @@ mod tests {
                 key_path: Path::new(""),
                 public_key: None,
                 kdf_params: Some(fast_kdf_params()),
+                key_type: KeyType::X25519,
             },
             Passphrase::new("desktop-progress-passphrase"),
             &|event: &ProgressEvent| shown.borrow_mut().push(progress_display(event)),
@@ -1646,6 +1741,7 @@ mod tests {
                 key_path: dummy_key,
                 public_key: None,
                 kdf_params: Some(fast_kdf_params()),
+                key_type: KeyType::X25519,
             },
             Passphrase::new(pass),
             &noop,
@@ -1668,6 +1764,7 @@ mod tests {
                 key_path: dummy_key,
                 public_key: None,
                 kdf_params: Some(fast_kdf_params()),
+                key_type: KeyType::X25519,
             },
             Passphrase::new(pass),
             &noop,
@@ -1689,6 +1786,7 @@ mod tests {
                 key_path: dummy_key,
                 public_key: None,
                 kdf_params: Some(fast_kdf_params()),
+                key_type: KeyType::X25519,
             },
             Passphrase::new(pass),
             &noop,
@@ -2364,10 +2462,10 @@ mod tests {
         );
     }
 
-    /// Every button, tab, tab list, and text input tells assistive technology
-    /// what it is called, and a tab's default action does what a click does:
-    /// it switches the form, unless it is already the active one. The status
-    /// is read out as it changes.
+    /// Every button, tab, tab list, radio button, radio group, and text input
+    /// tells assistive technology what it is called, and a tab's default
+    /// action does what a click does: it switches the form, unless it is
+    /// already the active one. The status is read out as it changes.
     #[test]
     #[cfg_attr(
         not(debug_assertions),
@@ -2412,6 +2510,11 @@ mod tests {
                 &[
                     (AccessibleRole::Button, "Choose key pair folder"),
                     (AccessibleRole::Tab, "Create key pair"),
+                    (AccessibleRole::RadioGroup, "Key type"),
+                    (
+                        AccessibleRole::RadioButton,
+                        "Post-quantum (X25519 and ML-KEM-768)",
+                    ),
                 ],
             ),
         ];
@@ -2424,6 +2527,8 @@ mod tests {
                 AccessibleRole::Button,
                 AccessibleRole::Tab,
                 AccessibleRole::TabList,
+                AccessibleRole::RadioButton,
+                AccessibleRole::RadioGroup,
                 AccessibleRole::TextInput,
             ] {
                 controls.extend(
@@ -2706,6 +2811,7 @@ mod tests {
                 key_path: Path::new(""),
                 public_key: None,
                 kdf_params: Some(fast_kdf_params()),
+                key_type: KeyType::X25519,
             },
             Passphrase::new("desktop-test-key-passphrase"),
             &|_: &ProgressEvent| {},
@@ -2835,6 +2941,7 @@ mod tests {
                 key_path: Path::new(""),
                 public_key: Some(PublicKey::from_key_file(&key_b).unwrap()),
                 kdf_params: None,
+                key_type: KeyType::X25519,
             },
             Passphrase::new("unused"),
             &|_: &ProgressEvent| {},
@@ -2878,6 +2985,7 @@ mod tests {
                 key_path: Path::new(""),
                 public_key: Some(PublicKey::from_key_file(&public_key).unwrap()),
                 kdf_params: None,
+                key_type: KeyType::X25519,
             },
             Passphrase::new("unused"),
             &|_: &ProgressEvent| {},
@@ -3131,6 +3239,44 @@ mod tests {
             MODE_RECIPIENT_ENCRYPT,
             "the other tab did not switch"
         );
+    }
+
+    /// The key type choice of Create key pair sets the kind of key pair the
+    /// operation makes and tells assistive technology which one is chosen.
+    /// Reset brings back X25519.
+    #[test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "needs Slint debug info, which is compiled in only when debug assertions are on"
+    )]
+    fn the_key_type_choice_sets_the_key_type() {
+        const X25519: &str = "AppWindow::x25519-choice";
+        const POST_QUANTUM: &str = "AppWindow::post-quantum-choice";
+
+        let app = headless_app();
+        app.show().unwrap();
+        app.set_mode(MODE_KEYGEN);
+        let checked = |id: &str| {
+            ElementHandle::find_by_element_id(&app, id)
+                .next()
+                .unwrap_or_else(|| panic!("no element {id}"))
+                .accessible_checked()
+        };
+        assert_eq!(chosen_key_type(&app), KeyType::X25519);
+        assert_eq!(checked(X25519), Some(true));
+        assert_eq!(checked(POST_QUANTUM), Some(false));
+
+        click(&app, POST_QUANTUM, PointerEventButton::Left);
+        assert_eq!(chosen_key_type(&app), KeyType::X25519MlKem768);
+        assert_eq!(checked(X25519), Some(false));
+        assert_eq!(checked(POST_QUANTUM), Some(true));
+
+        click(&app, X25519, PointerEventButton::Left);
+        assert_eq!(chosen_key_type(&app), KeyType::X25519);
+
+        click(&app, POST_QUANTUM, PointerEventButton::Left);
+        clear_fields(&app, &Arc::new(Mutex::new(None)));
+        assert_eq!(chosen_key_type(&app), KeyType::X25519);
     }
 
     /// The centre of the element `id`, in window coordinates.

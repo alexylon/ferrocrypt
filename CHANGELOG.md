@@ -14,6 +14,7 @@ All notable changes to FerroCrypt are documented in this file.
 - **The conformance corpus at `ferrocrypt-lib/testvectors/wire/` is now revision 2, which adds `x25519-mlkem768` cases; revision 1 is unchanged.**
 
 ### Changed
+- **In the desktop app, the button of Create key pair now says Create key pair instead of Generate key pair.** The line under the tabs also says what the form will do: encrypt or decrypt with a password, or create a standard or post-quantum key pair.
 - **The default recipient-string cap in `KeyReadLimits` is now 4,096 characters instead of 1,024.** A post-quantum public key is 2,017 characters, so it loads without raising the cap.
 - **Error messages now show a recipient type name of up to 15 characters in full, instead of 13.** `x25519-mlkem768` is no longer cut short.
 

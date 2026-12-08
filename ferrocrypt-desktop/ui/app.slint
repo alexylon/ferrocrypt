@@ -548,9 +548,9 @@ export component AppWindow inherits Window {
     property <bool> disable-start: is-working || (mode == Mode.passphrase-encrypt && (input-path == "" || password == "" || (require-password-repeated && !password-match))) || (mode == Mode.passphrase-decrypt && (input-path == "" || password == "")) || (mode == Mode.recipient-encrypt && (input-path == "" || key-path == "" || key-invalid)) || (mode == Mode.recipient-decrypt && (input-path == "" || password == "" || key-path == "" || key-invalid)) || (mode == Mode.keygen && (keygen-output-dir == "" || password == "" || (require-password-repeated && !password-match)));
     property <bool> is-encrypt-mode: mode == Mode.passphrase-encrypt || mode == Mode.recipient-encrypt || mode == Mode.keygen;
     property <bool> form-is-clean:
-        (mode == Mode.passphrase-encrypt || mode == Mode.recipient-encrypt) && hide-password && input-path == "" && output-path == "" && password == "" && password-repeated == "" && key-path == "" && keygen-output-dir == "" && conflict-warning == "" && status-ok == "" && status-err == "";
+        (mode == Mode.passphrase-encrypt || mode == Mode.recipient-encrypt) && hide-password && input-path == "" && output-path == "" && password == "" && password-repeated == "" && key-path == "" && keygen-output-dir == "" && !post-quantum && conflict-warning == "" && status-ok == "" && status-err == "";
     property <string> button-text:
-        mode == Mode.passphrase-encrypt || mode == Mode.recipient-encrypt ? "Encrypt" : mode == Mode.passphrase-decrypt || mode == Mode.recipient-decrypt ? "Decrypt" : "Generate key pair";
+        mode == Mode.passphrase-encrypt || mode == Mode.recipient-encrypt ? "Encrypt" : mode == Mode.passphrase-decrypt || mode == Mode.recipient-decrypt ? "Decrypt" : "Create key pair";
     property <color> strength-color:
         password-strength <= 1 ? Theme.error : password-strength == 2 ? Theme.warning : password-strength == 3 ? Theme.info : Theme.success;
     // Where the form starts: below the app's own title bar, if it has one.
@@ -704,7 +704,13 @@ export component AppWindow inherits Window {
             }
 
             mode-hint := Text {
-                text: mode == Mode.passphrase-encrypt || mode == Mode.passphrase-decrypt ? "Encrypt and decrypt with a password" : mode == Mode.keygen ? "Generate a key pair" : mode == Mode.recipient-decrypt && input-key-type != "" ? "Decrypt a file with a " + input-key-type + " private key" : mode == Mode.recipient-encrypt && input-path != "" && public-key-type != "" ? "Encrypt with a " + public-key-type + " public key" : "Encrypt with a public key, decrypt with a private key";
+                text: mode == Mode.passphrase-decrypt ? "Decrypt a file with a password"
+                    : mode == Mode.passphrase-encrypt && input-path != "" ? "Encrypt with a password"
+                    : mode == Mode.passphrase-encrypt ? "Encrypt and decrypt with a password"
+                    : mode == Mode.keygen ? "Create a " + (post-quantum ? "post-quantum" : "standard") + " key pair"
+                    : mode == Mode.recipient-decrypt && input-key-type != "" ? "Decrypt a file with a " + input-key-type + " private key"
+                    : mode == Mode.recipient-encrypt && input-path != "" && public-key-type != "" ? "Encrypt with a " + public-key-type + " public key"
+                    : "Encrypt with a public key, decrypt with a private key";
                 color: Theme.text-dim;
                 font-size: Theme.font-body;
                 horizontal-alignment: center;

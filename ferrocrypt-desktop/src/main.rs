@@ -130,6 +130,9 @@ const NO_PROGRESS: f32 = -1.0;
 /// final rename still follow.
 const FINISHING: &str = "Finishing\u{2026}";
 
+/// Status once Create key pair has made a key pair.
+const KEY_PAIR_CREATED: &str = "Key pair created \u{2014} public key selected";
+
 // Slint app modes — must match the `mode` property values in app.slint
 const MODE_PASSPHRASE_ENCRYPT: i32 = 0;
 const MODE_PASSPHRASE_DECRYPT: i32 = 1;
@@ -613,24 +616,7 @@ fn main() {
                         match result {
                             Ok(output) => {
                                 if let Some(dir) = keygen_dir {
-                                    let pub_key = path_to_string(&public_key_path(&dir));
-                                    app.set_password(Default::default());
-                                    app.set_password_repeated(Default::default());
-                                    app.set_hide_password(true);
-                                    app.set_password_strength(password_scorer::PW_EMPTY);
-                                    app.set_keygen_output_dir(Default::default());
-                                    app.set_keygen_output_dir_display(Default::default());
-                                    app.set_conflict_warning(Default::default());
-                                    app.set_status_err(Default::default());
-                                    app.set_mode(MODE_RECIPIENT_ENCRYPT);
-                                    // A private key chosen before belongs to
-                                    // another pair, so the user chooses again.
-                                    choose_public_key(&app, &pub_key, &selected_public_key);
-                                    app.set_chosen_private_key_path(Default::default());
-                                    show_key_for_mode(&app, &selected_public_key);
-                                    app.set_status_ok(
-                                        "Key pair generated \u{2014} public key selected".into(),
-                                    );
+                                    show_created_key_pair(&app, &dir, &selected_public_key);
                                 } else {
                                     clear_after_operation(&app, mode, &selected_public_key);
 
@@ -929,6 +915,35 @@ fn clear_fields(app: &AppWindow, selected_public_key: &SelectedPublicKey) {
     app.set_chosen_private_key_path(Default::default());
     app.set_mode(snap_back_mode(app.get_mode()));
     show_key_for_mode(app, selected_public_key);
+}
+
+/// Resets Create key pair after it made a key pair in `dir`, and selects
+/// the new public key for encrypting to it.
+fn show_created_key_pair(app: &AppWindow, dir: &str, selected_public_key: &SelectedPublicKey) {
+    let pub_key = path_to_string(&public_key_path(dir));
+    app.set_password(Default::default());
+    app.set_password_repeated(Default::default());
+    app.set_hide_password(true);
+    app.set_password_strength(password_scorer::PW_EMPTY);
+    app.set_keygen_output_dir(Default::default());
+    app.set_keygen_output_dir_display(Default::default());
+    app.set_post_quantum(false);
+    app.set_conflict_warning(Default::default());
+    app.set_status_err(Default::default());
+    app.set_mode(MODE_RECIPIENT_ENCRYPT);
+
+    // A private key chosen before belongs to another pair, so the user
+    // chooses again.
+    choose_public_key(app, &pub_key, selected_public_key);
+    app.set_chosen_private_key_path(Default::default());
+    show_key_for_mode(app, selected_public_key);
+
+    // A new key that cannot be read leaves only its error on show.
+    if app.get_key_invalid() {
+        app.set_status_ok(Default::default());
+    } else {
+        app.set_status_ok(KEY_PAIR_CREATED.into());
+    }
 }
 
 /// Takes `path`, chosen in the key field while the form was in `mode`, as
@@ -3469,6 +3484,7 @@ mod tests {
         let app = headless_app();
         app.show().unwrap();
         app.set_mode(MODE_KEYGEN);
+        assert_eq!(mode_hint(&app), "Create a standard key pair");
         let checked = |id: &str| {
             ElementHandle::find_by_element_id(&app, id)
                 .next()
@@ -3483,6 +3499,7 @@ mod tests {
         assert_eq!(chosen_key_type(&app), KeyType::X25519MlKem768);
         assert_eq!(checked(X25519), Some(false));
         assert_eq!(checked(POST_QUANTUM), Some(true));
+        assert_eq!(mode_hint(&app), "Create a post-quantum key pair");
 
         click(&app, X25519, PointerEventButton::Left);
         assert_eq!(chosen_key_type(&app), KeyType::X25519);
@@ -3490,6 +3507,85 @@ mod tests {
         click(&app, POST_QUANTUM, PointerEventButton::Left);
         clear_fields(&app, &Arc::new(Mutex::new(None)));
         assert_eq!(chosen_key_type(&app), KeyType::X25519);
+    }
+
+    /// A key type chosen in Create key pair is part of the form: Reset stays
+    /// enabled for it while another mode hides it, and a created key pair
+    /// leaves the next one standard, as it leaves the folder empty.
+    #[test]
+    fn the_key_type_choice_goes_with_the_form() {
+        let dir = fs_matrix_tempdir().expect("tempdir");
+        let selected: SelectedPublicKey = Arc::new(Mutex::new(None));
+        let app = headless_app();
+        app.show().unwrap();
+        let reset_enabled = || {
+            ElementHandle::find_by_element_id(&app, "AppWindow::reset-ta")
+                .next()
+                .expect("the Reset button exists")
+                .accessible_enabled()
+        };
+
+        app.set_mode(MODE_RECIPIENT_ENCRYPT);
+        assert_eq!(reset_enabled(), Some(false), "the form starts clean");
+        app.set_mode(MODE_KEYGEN);
+        click(
+            &app,
+            "AppWindow::post-quantum-choice",
+            PointerEventButton::Left,
+        );
+        app.set_mode(MODE_RECIPIENT_ENCRYPT);
+        assert_eq!(reset_enabled(), Some(true), "the hidden choice is kept");
+        clear_fields(&app, &selected);
+        assert_eq!(reset_enabled(), Some(false), "Reset clears the choice");
+
+        app.set_mode(MODE_KEYGEN);
+        app.set_post_quantum(true);
+        let key_dir = dir.path().join("keys");
+        generate_test_key_pair_of_type(&key_dir, KeyType::X25519MlKem768);
+        show_created_key_pair(&app, &path_to_string(&key_dir), &selected);
+        assert_eq!(chosen_key_type(&app), KeyType::X25519);
+        assert_eq!(app.get_mode(), MODE_RECIPIENT_ENCRYPT);
+        assert_eq!(app.get_public_key_type(), "post-quantum");
+        assert_eq!(app.get_status_ok(), KEY_PAIR_CREATED);
+    }
+
+    /// The line under the tabs says what the Password tab does with the
+    /// selected source.
+    #[test]
+    fn the_password_hint_follows_the_source() {
+        let app = headless_app();
+        app.show().unwrap();
+        for (mode, source, hint) in [
+            (
+                MODE_PASSPHRASE_ENCRYPT,
+                "",
+                "Encrypt and decrypt with a password",
+            ),
+            (
+                MODE_PASSPHRASE_ENCRYPT,
+                "note.txt",
+                "Encrypt with a password",
+            ),
+            (
+                MODE_PASSPHRASE_DECRYPT,
+                "note.txt.fcr",
+                "Decrypt a file with a password",
+            ),
+        ] {
+            app.set_mode(mode);
+            app.set_input_path(source.into());
+            assert_eq!(mode_hint(&app), hint, "mode {mode}, source {source:?}");
+        }
+    }
+
+    /// The line under the tabs, as assistive technology reads it.
+    fn mode_hint(app: &AppWindow) -> String {
+        ElementHandle::find_by_element_id(app, "AppWindow::mode-hint")
+            .next()
+            .expect("the hint exists")
+            .accessible_label()
+            .unwrap_or_default()
+            .to_string()
     }
 
     /// The centre of the element `id`, in window coordinates.

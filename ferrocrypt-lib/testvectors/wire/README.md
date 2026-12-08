@@ -12,14 +12,17 @@ rules, and freeze policy this corpus follows. Where this document and
 
 ```text
 SCHEMA-VERSION  = 1     manifest grammar
-CORPUS-REVISION = 1     append-only content revision
-baseline_id     = 0.3.0 the compatibility promise these cases evidence
+CORPUS-REVISION = 2     append-only content revision
+baseline_id     = 0.3.0 the compatibility promise of revision 1
+baseline_id     = 0.5.0 the compatibility promise revision 2 adds
 ```
 
 ## Status
 
 **Frozen.** Corpus revision 1 is frozen at stable release `0.3.0`; the `v0.3.0`
-tag addresses it permanently at the URL `FORMAT.md` §12.3 names. Its manifest
+tag addresses it permanently at the URL `FORMAT.md` §12.3 names. Revision 2,
+which adds the `x25519-mlkem768` cases of the `0.5.0` baseline, is frozen at
+stable release `0.5.0` and the `v0.5.0` tag. Its manifest
 rows, artifact bytes, expected results, digests, and class meanings are
 append-only and immutable: a later revision appends rows and increments
 `CORPUS-REVISION`, and corrections use the errata mechanism in §12.3 rather
@@ -37,7 +40,7 @@ than edits.
 | `limit-profiles.tsv` | The local resource limits each case is evaluated under |
 | `origins.tsv` | Provenance of every payload encryption |
 | `cases.tsv` | One row per case: artifact, outcome, and expectation |
-| `errata.tsv` | Corrections to frozen rows; empty in revision 1 |
+| `errata.tsv` | Corrections to frozen rows; empty in revisions 1 and 2 |
 | `artifacts/` | The bytes under test, by artifact kind |
 | `expected/` | Byte-exact expected results for accepted cases |
 | `kat/stream/` | Payload STREAM known-answer material |
@@ -96,12 +99,15 @@ refused, and never choose them from the expected result — a cap can refuse
 with a class other than `resource_cap_exceeded`. The values are frozen with the
 corpus and do not follow FerroCrypt's defaults, which may change between
 releases. Most cases name `default-0.3.0`, the defaults of FerroCrypt
-`0.3.0`. A case that has to sit on a limit those defaults keep out of reach
-names a profile that changes only what it needs: `header-structural-maxima`
-raises the header-length, recipient-count, and recipient-body caps to the
-structural maxima of `FORMAT.md` §3.1 to §3.3, `small-artifact-caps` sets
-every cap to exactly what the one-byte passphrase file and the key pair of
-the corpus need, each `lowered-*` profile lowers one cap, and
+`0.3.0`, and most cases of revision 2 name `default-0.5.0`: the same values
+with a recipient-string cap of 4,096, because an `x25519-mlkem768` recipient
+string of 2,017 characters is over the cap of 1,024. A case that has to sit on
+a limit those defaults keep out of reach names a profile that changes only
+what it needs: `header-structural-maxima` raises the header-length,
+recipient-count, and recipient-body caps to the structural maxima of
+`FORMAT.md` §3.1 to §3.3, `small-artifact-caps` sets every cap to exactly
+what the one-byte passphrase file and the key pair of the corpus need, each
+`lowered-*` profile lowers one cap, and
 `recipient-string-structural-maximum` raises the recipient-string cap to the
 §7 ceiling, so a string carrying key material on or past its maximum reaches
 the payload checks. One profile serves the check order instead of a limit:
@@ -180,8 +186,8 @@ of passing unnoticed. Both print the counts they covered. The first also
 checks that each cap a limit profile lowers above zero is exactly what one of
 that profile's accepted cases needs: lowered by one more, it must refuse that
 case with the class a reader reports for that cap. Each cap a profile raises
-above its default must be needed by one of that profile's cases: restored to
-the default, it must refuse that case with the same class. Each cap a profile
+above `default-0.3.0` must be needed by one of that profile's cases: restored
+to that value, it must refuse that case with the same class. Each cap a profile
 other than `small-artifact-caps` lowers to zero must be needed by one of its
 cases: that case is refused with the class of the cap, and with the default
 restored it is still refused, with another class.
@@ -338,3 +344,21 @@ Two areas are covered in a shape worth stating: a directory root's expected
 result is the extraction listing §12.3 defines rather than a single plaintext
 file, and stored permission modes are evidenced by rejection cases only,
 because §9.13 makes Unix permission restoration best-effort on Windows.
+
+## Coverage of revision 2
+
+Every item the §12.3 revision-2 table names is present. The two
+`x25519-mlkem768` key pairs are `artifacts/private-key/recipient-pq-a.private.key`
+and `recipient-pq-b.private.key`, under the credentials `private-key-pq-a` and
+`private-key-pq-b`; `private-key-pq-a-wrong-unlock` pairs the first with the
+wrong passphrase. `x25519-mlkem768-small-order-ephemeral` stores the §12.3
+small-order value as `x25519_ephemeral`, which passes the preflight, so the
+decapsulation itself meets the all-zero X25519 shared secret.
+
+The check-order cases extend the revision-1 evidence to the new step-8 check.
+The `recipient-step8-order-argon2id-and-x25519-mlkem768-` cases hold a
+defective entry of each type, in both orders;
+`recipient-order-x25519-mlkem768-content-before-mixing` puts that check before
+the mixing rules; and `walk-order-x25519-mlkem768-ephemeral-before-mixing-and-cap`
+damages the middle entry of `walk-order-mixed-entries`, as the revision-1
+`walk-order-` cases do.

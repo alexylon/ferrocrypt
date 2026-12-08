@@ -14,8 +14,9 @@ use ferrocrypt_test_support::wire_manifest::{
 
 use super::{
     Breaks, CheckList, Direction, LoadedReadings, ProfileCaps, ReaderCapabilities, Row, across,
-    assert_specification_report, corpus_root, evidence, length_rule_breaks, limit_profiles,
-    load_readings, rejected_cases, reopens, stray_open_pairs, type_name_breaks,
+    assert_specification_report, breaks_public_key_rules, corpus_root, evidence,
+    length_rule_breaks, limit_profiles, load_readings, native_key_type, rejected_cases, reopens,
+    stray_open_pairs, type_name_breaks,
 };
 use crate::format::{read_u16_be, read_u32_be};
 use crate::key::private::has_private_key_signature;
@@ -26,7 +27,6 @@ use crate::key::public::{
     compute_checksum,
 };
 use crate::recipient::name::TYPE_NAME_MAX_LEN;
-use crate::recipient::native::x25519;
 
 /// One check of the `public.key` list, in the order the specification fixes.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -486,10 +486,14 @@ fn string_breaks(
             type_name: None,
         };
     };
-    let native = type_name == x25519::TYPE_NAME.as_bytes();
+    let key_type = native_key_type(type_name);
     let added =
         std::str::from_utf8(type_name).is_ok_and(|name| capabilities.key_types.contains(name));
-    let named = type_name_breaks(type_name, native || added, reading.support_of_any_name);
+    let named = type_name_breaks(
+        type_name,
+        key_type.is_some() || added,
+        reading.support_of_any_name,
+    );
     if let Some(certain) = named.grammar {
         breaks.add(TypeName, certain);
     }
@@ -516,25 +520,22 @@ fn string_breaks(
     if let Some(certain) = named.support {
         breaks.add(TypeSupport, certain);
     }
-    if native {
-        let declared_wrong = material_len != x25519::PUBLIC_KEY_SIZE;
+    if let Some(key_type) = key_type {
+        let size = key_type.public_key_size();
+        let declared_wrong = material_len != size;
         // A reader that takes the material up to the checksum may judge its
         // length by those bytes or by the declared field.
         let length_rule = match reading.tail {
             Tail::MaterialToChecksum => length_rule_breaks(
                 declared_wrong,
-                material.map(|material| material.len() != x25519::PUBLIC_KEY_SIZE),
+                material.map(|material| material.len() != size),
             ),
             Tail::Declared | Tail::ChecksumAtEnd => declared_wrong.then_some(true),
         };
         if let Some(certain) = length_rule {
             breaks.add(TypeRules, certain);
         }
-        let key_rule = material
-            .and_then(|material| <&[u8; x25519::PUBLIC_KEY_SIZE]>::try_from(material).ok())
-            .is_some_and(|key| {
-                x25519::is_zero_public_key(key) || !x25519::is_canonical_public_key_encoding(key)
-            });
+        let key_rule = material.is_some_and(|material| breaks_public_key_rules(key_type, material));
         if key_rule {
             breaks.add(TypeRules, true);
         }

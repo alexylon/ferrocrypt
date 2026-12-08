@@ -61,7 +61,9 @@ use ferrocrypt_test_support::wire_manifest::{
 };
 
 use crate::crypto::kdf::{KdfLimit, KdfParams};
+use crate::key::KeyType;
 use crate::recipient::name::{TYPE_NAME_MAX_LEN, validate_type_name_grammar};
+use crate::recipient::native::{x25519, x25519_mlkem768};
 use crate::{CryptoError, HeaderReadLimits, KeyReadLimits};
 
 mod fcr;
@@ -483,6 +485,27 @@ fn over_kdf_cap(params: KdfParams, kdf_limit: &KdfLimit) -> bool {
 /// Whether one of `a` and `b` is among `xs` and the other among `ys`.
 fn across<C: PartialEq>(a: C, b: C, xs: &[C], ys: &[C]) -> bool {
     (xs.contains(&a) && ys.contains(&b)) || (xs.contains(&b) && ys.contains(&a))
+}
+
+/// The native key type `type_name` names, if any.
+fn native_key_type(type_name: &[u8]) -> Option<KeyType> {
+    std::str::from_utf8(type_name)
+        .ok()
+        .and_then(KeyType::from_type_name)
+}
+
+/// Whether `material`, of the public-key size of `key_type`, breaks a rule
+/// `FORMAT.md` §7 sets for that type's public keys. No secret of the type
+/// yields such a key: an X25519 secret gives a canonical nonzero value, and an
+/// X-Wing seed a key that keeps every §2.5 rule.
+fn breaks_public_key_rules(key_type: KeyType, material: &[u8]) -> bool {
+    match key_type {
+        KeyType::X25519 => <&[u8; x25519::PUBLIC_KEY_SIZE]>::try_from(material).is_ok_and(|key| {
+            x25519::is_zero_public_key(key) || !x25519::is_canonical_public_key_encoding(key)
+        }),
+        KeyType::X25519MlKem768 => <&[u8; x25519_mlkem768::PUBLIC_KEY_SIZE]>::try_from(material)
+            .is_ok_and(|key| !x25519_mlkem768::is_valid_public_key(key)),
+    }
 }
 
 /// Whether a length rule breaks for the readers that make it first, when a

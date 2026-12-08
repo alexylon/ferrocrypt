@@ -30,17 +30,20 @@ use crate::format::{
     PREFIX_HEADER_LEN_OFFSET, PREFIX_KIND_OFFSET, PREFIX_SIZE, PREFIX_VERSION_OFFSET,
     RECIPIENT_COUNT_MAX, read_u16_be, read_u32_be, verify_header_mac,
 };
+use crate::key::KeyType;
 use crate::key::files::read_private_key_bytes;
-use crate::key::private::PrivateKeyHeader;
+use crate::key::private::{PRIVATE_KEY_HEADER_FIXED_SIZE, PrivateKeyHeader};
 use crate::passphrase::Passphrase;
 use crate::recipient::entry::{
     ENTRY_BODY_LEN_OFFSET, ENTRY_HEADER_SIZE, ENTRY_RECIPIENT_FLAGS_OFFSET,
     ENTRY_TYPE_NAME_LEN_OFFSET, RECIPIENT_FLAG_CRITICAL, RecipientEntry,
 };
 use crate::recipient::name::TYPE_NAME_MAX_LEN;
-use crate::recipient::native::{argon2id, x25519};
+use crate::recipient::native::{OpenedKeyFile, argon2id, open_key_file, x25519, x25519_mlkem768};
 use crate::recipient::policy::{NativeRecipientType, enforce_recipient_mixing_policy};
-use crate::wire_vector_gen::{CorpusCredential, WALK_ORDER_CASE_PREFIX, read_credential};
+use crate::wire_vector_gen::{
+    CorpusCredential, WALK_ORDER_CASE_PREFIX, X25519_MLKEM768_EPHEMERAL_OFFSET, read_credential,
+};
 use crate::{CryptoError, FormatDefect};
 
 /// One check of the `.fcr` list, in the order the specification fixes.
@@ -102,6 +105,9 @@ enum Fcr {
     Argon2idContent,
     /// §3.7 step 8, content pass: an `x25519` ephemeral key is refused.
     X25519Content,
+    /// §3.7 step 8, content pass: an `x25519-mlkem768` `x25519_ephemeral` is
+    /// refused.
+    X25519MlKem768Content,
     /// §3.7 step 9: the recipient mix is illegal.
     Mixing,
     /// §3.7, between steps 9 and 10: the aggregate header-MAC work is above
@@ -114,11 +120,12 @@ enum Fcr {
     KdfCap,
     /// The supplied private key does not unlock.
     KeyUnlock,
-    /// An `x25519` key agreement yields the all-zero shared secret.
+    /// The X25519 key agreement of an `x25519` or `x25519-mlkem768` recipient
+    /// yields the all-zero shared secret.
     KeyAgreement,
     /// No `argon2id` recipient opens with the supplied passphrase.
     PassphraseUnwrap,
-    /// No `x25519` recipient opens with the supplied private key.
+    /// No recipient of the supplied private key's type opens with it.
     KeyUnwrap,
     /// Every recipient that opens fails the header MAC.
     HeaderMac,
@@ -138,12 +145,13 @@ const TRYING: [Fcr; 6] = [
 ];
 
 /// The §3.7 checks made once per recipient entry.
-const PER_ENTRY_STEPS: [Fcr; 5] = [
+const PER_ENTRY_STEPS: [Fcr; 6] = [
     UnknownCritical,
     NativeFlags,
     NativeLength,
     Argon2idContent,
     X25519Content,
+    X25519MlKem768Content,
 ];
 
 /// The recipient-entry framing checks of §3.3, which §3.3 makes on each entry
@@ -184,6 +192,7 @@ fn pass(check: Fcr) -> Option<Pass> {
         NativeFlags | NativeLength => Some(Pass::NativeFraming),
         Argon2idContent => Some(Pass::Content(NativeRecipientType::Argon2id)),
         X25519Content => Some(Pass::Content(NativeRecipientType::X25519)),
+        X25519MlKem768Content => Some(Pass::Content(NativeRecipientType::X25519MlKem768)),
         _ => None,
     }
 }
@@ -204,17 +213,11 @@ const NATIVE_TYPES: [NativeRecipientType; 3] = {
 };
 
 /// The step-8 content check of a native type.
-///
-/// The list covers the native types of the corpus baseline. `x25519-mlkem768`
-/// came later, so no frozen case holds an entry of it, and one that did would
-/// need checks of its own here.
 fn content_check(native: NativeRecipientType) -> Fcr {
     match native {
         NativeRecipientType::Argon2id => Argon2idContent,
         NativeRecipientType::X25519 => X25519Content,
-        NativeRecipientType::X25519MlKem768 => {
-            panic!("the frozen corpus holds no x25519-mlkem768 entry")
-        }
+        NativeRecipientType::X25519MlKem768 => X25519MlKem768Content,
     }
 }
 
@@ -223,13 +226,13 @@ fn content_check(native: NativeRecipientType) -> Fcr {
 fn one_entry_breaks_both(a: Fcr, b: Fcr) -> bool {
     let pair = |x: Fcr, y: Fcr| (a == x && b == y) || (a == y && b == x);
     let across = |xs: &[Fcr], ys: &[Fcr]| xs.iter().any(|&x| ys.iter().any(|&y| pair(x, y)));
-    let native = [NativeFlags, NativeLength, Argon2idContent, X25519Content];
-    let content = [Argon2idContent, X25519Content];
+    let content = [Argon2idContent, X25519Content, X25519MlKem768Content];
+    let native = [&[NativeFlags, NativeLength][..], &content].concat();
     // A native name has a legal length and grammar and a known type, a body's
     // content is read only at its type's length, and an entry has one type.
     !(across(&[TypeNameLen, TypeNameGrammar, UnknownCritical], &native)
         || across(&[BodyLenMax, NativeLength], &content)
-        || pair(Argon2idContent, X25519Content))
+        || (a != b && content.contains(&a) && content.contains(&b)))
 }
 
 /// Whether no file breaks both checks under any one reading.
@@ -255,6 +258,7 @@ fn exclusive(a: Fcr, b: Fcr) -> bool {
             NativeLength,
             Argon2idContent,
             X25519Content,
+            X25519MlKem768Content,
             Mixing,
             HeaderMacWorkCap,
         ]
@@ -298,6 +302,7 @@ impl CheckList for FcrList {
             NativeLength,
             Argon2idContent,
             X25519Content,
+            X25519MlKem768Content,
             Mixing,
             HeaderMacWorkCap,
             NoSupportedRecipient,
@@ -325,10 +330,16 @@ impl CheckList for FcrList {
             }
             RecipientCountRange => "recipient_count_out_of_range",
             ExtLenMax => "extension_region_too_large",
-            EntryHeaderShort | TypeNameLen | BodyLenMax | EntryFit | TrailingBytes
-            | NativeFlags | NativeLength | X25519Content | KeyAgreement => {
-                "malformed_recipient_entry"
-            }
+            EntryHeaderShort
+            | TypeNameLen
+            | BodyLenMax
+            | EntryFit
+            | TrailingBytes
+            | NativeFlags
+            | NativeLength
+            | X25519Content
+            | X25519MlKem768Content
+            | KeyAgreement => "malformed_recipient_entry",
             FlagsReserved => "recipient_flags_reserved",
             TypeNameGrammar => "malformed_type_name",
             UnknownCritical => "unknown_critical_recipient",
@@ -953,12 +964,20 @@ enum Opened {
         /// The KDF parameters the key stores, which the unlock's KDF caps
         /// bound.
         kdf_params: KdfParams,
-        /// The X25519 secret, or none when the unlock passphrase is wrong.
-        secret: Option<Zeroizing<[u8; x25519::PRIVATE_KEY_SIZE]>>,
+        /// The recipient type of the key's type, as its cleartext names it.
+        native: NativeRecipientType,
+        /// The secret, or none when the unlock passphrase is wrong.
+        secret: Option<Secret>,
     },
     /// A private key the reader refuses for a reason other than a wrong
     /// passphrase.
     RefusedKey(String),
+}
+
+/// The secret of an unlocked private key, ready to try entries of its type.
+enum Secret {
+    X25519(Zeroizing<[u8; x25519::PRIVATE_KEY_SIZE]>),
+    X25519MlKem768(Box<x25519_mlkem768::ExpandedPrivateKey>),
 }
 
 /// What a credential decides about a file under one reading.
@@ -975,7 +994,7 @@ enum Tried {
     /// The file key the body opens.
     Opened(KeptFileKey),
     Refused,
-    /// An `x25519` key agreement with the all-zero shared secret.
+    /// An X25519 key agreement with the all-zero shared secret.
     ZeroSharedSecret,
 }
 
@@ -999,26 +1018,39 @@ fn open_credential(root: &Path, credential_id: &str, profile: &Row) -> Opened {
             let key_read = ProfileCaps::new(profile).key_read();
             let bytes = read_private_key_bytes(&key, key_read.private_key_wrapped_secret_len())
                 .expect("read a corpus private key");
-            let kdf_params = match PrivateKeyHeader::from_file_bytes(&bytes) {
-                Ok(header) => header.kdf_params,
+            let header = match PrivateKeyHeader::from_file_bytes(&bytes) {
+                Ok(header) => header,
                 Err(refusal) => return Opened::RefusedKey(format!("{refusal:?}")),
+            };
+            let type_name = bytes
+                .get(PRIVATE_KEY_HEADER_FIXED_SIZE..)
+                .and_then(|rest| rest.get(..usize::from(header.type_name_len)))
+                .and_then(|name| std::str::from_utf8(name).ok());
+            let Some(native) = type_name
+                .and_then(KeyType::from_type_name)
+                .map(KeyType::recipient_type)
+            else {
+                return Opened::RefusedKey(format!("its type {type_name:?} is not supported"));
             };
             let any_cost = KdfLimit::new(u32::MAX)
                 .max_time_cost(u32::MAX)
                 .max_lanes(u32::MAX)
                 .max_work(u64::MAX);
-            let secret = match x25519::open_x25519_private_key(
-                &key,
-                &unlock,
-                Some(&any_cost),
-                key_read,
-                &|_| {},
-            ) {
-                Ok(secret) => Some(secret),
+            let secret = match open_key_file(&key, &unlock, Some(&any_cost), key_read, &|_| {}) {
+                Ok(OpenedKeyFile::X25519(opened)) => Some(Secret::X25519(opened.secret)),
+                Ok(OpenedKeyFile::X25519MlKem768(opened)) => {
+                    Some(Secret::X25519MlKem768(Box::new(
+                        x25519_mlkem768::ExpandedPrivateKey::from_seed(opened.secret),
+                    )))
+                }
                 Err(CryptoError::KeyFileUnlockFailed) => None,
                 Err(refusal) => return Opened::RefusedKey(format!("{refusal:?}")),
             };
-            Opened::PrivateKey { kdf_params, secret }
+            Opened::PrivateKey {
+                kdf_params: header.kdf_params,
+                native,
+                secret,
+            }
         }
     }
 }
@@ -1031,11 +1063,18 @@ fn try_body(opened: &Opened, body: &[u8], kdf_limit: &KdfLimit) -> Tried {
             argon2id::unwrap(body, passphrase, Some(kdf_limit), &|_| {})
         }
         Opened::PrivateKey {
-            secret: Some(secret),
+            secret: Some(Secret::X25519(secret)),
             ..
         } => {
             let body = body.try_into().expect("a body of the native length");
             x25519::unwrap(body, secret)
+        }
+        Opened::PrivateKey {
+            secret: Some(Secret::X25519MlKem768(private_key)),
+            ..
+        } => {
+            let body = body.try_into().expect("a body of the native length");
+            x25519_mlkem768::unwrap(body, private_key)
         }
         Opened::None | Opened::PrivateKey { secret: None, .. } | Opened::RefusedKey(_) => {
             panic!("only an opened credential tries a body")
@@ -1057,9 +1096,9 @@ fn try_body(opened: &Opened, body: &[u8], kdf_limit: &KdfLimit) -> Tried {
 /// one the preflight refuses is not tried, as no single outcome holds for every
 /// reader, but a reader may still apply the KDF caps to the parameters such an
 /// `argon2id` body holds, or make a key agreement on the key such an `x25519`
-/// body holds. A cap those parameters break is therefore uncertain, and so is
-/// that key agreement when it yields the all-zero shared secret or the
-/// preflight refuses the key, on which readers differ. The other `argon2id`
+/// or `x25519-mlkem768` body holds. A cap those parameters break is therefore
+/// uncertain, and so is that key agreement when it yields the all-zero shared
+/// secret or the preflight refuses the key, on which readers differ. The other `argon2id`
 /// bodies are checked against the KDF caps, and the bodies within them are
 /// tried. A KDF cap or key agreement an entry breaks is also uncertain when a
 /// reader may never reach that entry: one that makes the step-8 framing checks
@@ -1114,25 +1153,29 @@ fn credential_breaks(
                 field(profile, "limit_profile_id")
             ));
         }
-        Opened::PrivateKey { secret: None, .. } => {
+        Opened::PrivateKey {
+            native,
+            secret: None,
+            ..
+        } => {
             // A reader may wait to unlock the key until it has an entry to
             // try with it; one with nonzero flags it may skip.
             let must_try = walk.entries.iter().any(|entry| {
-                entry.type_name.as_deref() == Some(x25519::TYPE_NAME.as_bytes())
+                entry.type_name.as_deref() == Some(native.type_name().as_bytes())
                     && entry.flags == 0
-                    && triable(NativeRecipientType::X25519, entry).is_some()
+                    && triable(*native, entry).is_some()
             });
             if must_try {
                 broken.certain.insert((KeyUnlock, None));
             } else {
                 broken.uncertain.insert((KeyUnlock, None));
             }
-            if every_entry_tried_first(NativeRecipientType::X25519) {
+            if every_entry_tried_first(*native) {
                 broken.first_try.insert(KeyUnlock);
             }
             return Decided::Breaks(broken);
         }
-        Opened::PrivateKey { .. } => (NativeRecipientType::X25519, KeyUnwrap),
+        Opened::PrivateKey { native, .. } => (*native, KeyUnwrap),
     };
     let of_type: Vec<&Entry> = walk
         .entries
@@ -1147,8 +1190,6 @@ fn credential_breaks(
     // before it tries an entry skips one with nonzero flags.
     let mut met: Vec<(Fcr, bool)> = Vec::new();
     let mut within_caps: Vec<(&[u8], bool)> = Vec::new();
-    let ephemeral_key = x25519::EPHEMERAL_PUBLIC_KEY_OFFSET
-        ..x25519::EPHEMERAL_PUBLIC_KEY_OFFSET + x25519::PUBLIC_KEY_SIZE;
     for entry in of_type {
         let skippable = entry.flags != 0;
         let Some(body) = triable(native, entry) else {
@@ -1157,27 +1198,29 @@ fn credential_breaks(
                 NativeRecipientType::Argon2id => stored_kdf_params(&entry.body)
                     .is_some_and(|params| over_kdf_cap(params, &kdf_limit))
                     .then_some(KdfCap),
-                NativeRecipientType::X25519 => entry
-                    .body
-                    .get(ephemeral_key.clone())
-                    .is_some_and(|key| {
-                        // The agreement on the key the body holds, in an
-                        // otherwise empty body. Readers differ on a key the
-                        // preflight refuses, so such a key may yield the
-                        // all-zero secret for some of them.
-                        let mut padded = vec![0; native.body_len()];
-                        padded[ephemeral_key.clone()].copy_from_slice(key);
-                        native.validate_body(&padded).is_err()
-                            || matches!(
-                                tried
-                                    .entry((credential_id.to_string(), padded.clone()))
-                                    .or_insert_with(|| try_body(opened, &padded, &kdf_limit)),
-                                Tried::ZeroSharedSecret
-                            )
-                    })
-                    .then_some(KeyAgreement),
-                NativeRecipientType::X25519MlKem768 => {
-                    panic!("the corpus credentials open argon2id and x25519 entries only")
+                NativeRecipientType::X25519 | NativeRecipientType::X25519MlKem768 => {
+                    let ephemeral_key = ephemeral_key(native);
+                    entry
+                        .body
+                        .get(ephemeral_key.clone())
+                        .is_some_and(|key| {
+                            // The agreement on the key the body holds, in an
+                            // otherwise empty body. Readers differ on a key the
+                            // preflight refuses, so such a key may yield the
+                            // all-zero secret for some of them.
+                            let mut padded = vec![0; native.body_len()];
+                            padded[ephemeral_key].copy_from_slice(key);
+                            native.validate_body(&padded).is_err()
+                                || matches!(
+                                    tried
+                                        .entry((credential_id.to_string(), padded.clone()))
+                                        .or_insert_with(|| {
+                                            try_body(opened, &padded, &kdf_limit)
+                                        }),
+                                    Tried::ZeroSharedSecret
+                                )
+                        })
+                        .then_some(KeyAgreement)
                 }
             };
             broken.uncertain.extend(doubtful.map(|check| (check, None)));
@@ -1197,7 +1240,7 @@ fn credential_breaks(
     }
     let mut candidates = Vec::new();
     let mut zero_on_every_try = true;
-    if native == NativeRecipientType::X25519 || cap_broken || !met.is_empty() {
+    if native != NativeRecipientType::Argon2id || cap_broken || !met.is_empty() {
         for (body, skippable) in within_caps {
             let outcome = tried
                 .entry((credential_id.to_string(), body.to_vec()))
@@ -1230,11 +1273,26 @@ fn credential_breaks(
             broken.certain.insert((HeaderMac, None));
         }
     }
-    if native == NativeRecipientType::X25519 && zero_on_every_try && every_entry_tried_first(native)
+    if native != NativeRecipientType::Argon2id
+        && zero_on_every_try
+        && every_entry_tried_first(native)
     {
         broken.first_try.insert(KeyAgreement);
     }
     Decided::Breaks(broken)
+}
+
+/// Where the body of a public-key recipient type holds the X25519 public value
+/// its key agreement takes: the ephemeral key of an `x25519` body, and the
+/// `x25519_ephemeral` that ends the X-Wing ciphertext of an `x25519-mlkem768`
+/// one.
+fn ephemeral_key(native: NativeRecipientType) -> std::ops::Range<usize> {
+    let start = match native {
+        NativeRecipientType::X25519 => x25519::EPHEMERAL_PUBLIC_KEY_OFFSET,
+        NativeRecipientType::X25519MlKem768 => X25519_MLKEM768_EPHEMERAL_OFFSET,
+        NativeRecipientType::Argon2id => panic!("an argon2id body holds no key"),
+    };
+    start..start + x25519::PUBLIC_KEY_SIZE
 }
 
 /// The body of `entry` a reader tries with a credential for `native`: all of

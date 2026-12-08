@@ -14,8 +14,9 @@ use zeroize::Zeroizing;
 
 use super::{
     Breaks, CheckList, Direction, LoadedReadings, ProfileCaps, ReaderCapabilities, Row, across,
-    assert_specification_report, corpus_root, evidence, length_rule_breaks, limit_profiles,
-    load_readings, over_kdf_cap, rejected_cases, reopens, stray_open_pairs, type_name_breaks,
+    assert_specification_report, breaks_public_key_rules, corpus_root, evidence,
+    length_rule_breaks, limit_profiles, load_readings, native_key_type, over_kdf_cap,
+    rejected_cases, reopens, stray_open_pairs, type_name_breaks,
 };
 use crate::crypto::aead::{WRAP_NONCE_SIZE, open_with_aad};
 use crate::crypto::kdf::{ARGON2_SALT_SIZE, KDF_PARAMS_SIZE, KdfParams};
@@ -25,6 +26,7 @@ use crate::error::FormatDefect;
 use crate::format::{
     KIND_PRIVATE_KEY, MAGIC, MAGIC_SIZE, RECIPIENT_STRING_PREFIX, read_u16_be, read_u32_be,
 };
+use crate::key::KeyType;
 use crate::key::files::read_private_key_bytes;
 use crate::key::private::{
     ARGON2_SALT_OFFSET, EXT_LEN_OFFSET, HKDF_INFO_PRIVATE_KEY_WRAP, KDF_PARAMS_OFFSET,
@@ -36,7 +38,7 @@ use crate::key::private::{
 };
 use crate::passphrase::Passphrase;
 use crate::recipient::name::TYPE_NAME_MAX_LEN;
-use crate::recipient::native::x25519;
+use crate::recipient::native::{x25519, x25519_mlkem768};
 use crate::wire_vector_gen::{CorpusCredential, read_credential};
 use crate::{CryptoError, KeyReadLimits};
 
@@ -632,11 +634,15 @@ fn reading_breaks(
         PRIVATE_KEY_HEADER_FIXED_SIZE as u64,
         lengths.type_name_end(),
     );
-    let native = type_name == Some(x25519::TYPE_NAME.as_bytes());
+    let key_type = type_name.and_then(native_key_type);
     let named = type_name.map(|name| {
         let added =
             std::str::from_utf8(name).is_ok_and(|name| capabilities.key_types.contains(name));
-        type_name_breaks(name, native || added, reading.support_of_any_name)
+        type_name_breaks(
+            name,
+            key_type.is_some() || added,
+            reading.support_of_any_name,
+        )
     });
     if let Some(certain) = named.as_ref().and_then(|named| named.grammar) {
         breaks.add(TypeName, certain);
@@ -670,20 +676,21 @@ fn reading_breaks(
     if let Some(certain) = named.and_then(|named| named.support) {
         breaks.add(TypeSupport, certain);
     }
-    if native {
+    if let Some(key_type) = key_type {
         let public = held(read, lengths.type_name_end(), lengths.public_end())
-            .and_then(|public| <[u8; x25519::PUBLIC_KEY_SIZE]>::try_from(public).ok());
-        if lengths.public != x25519::PUBLIC_KEY_SIZE as u64 {
+            .filter(|public| public.len() == key_type.public_key_size());
+        if lengths.public != key_type.public_key_size() as u64 {
             breaks.add(TypeRules, true);
         }
-        let secret_declared_wrong = lengths.wrapped_secret != x25519::WRAPPED_SECRET_LEN as u64;
+        let wrapped_secret_len = key_type.wrapped_secret_len();
+        let secret_declared_wrong = lengths.wrapped_secret != wrapped_secret_len as u64;
         // A reader that takes every byte after `ext_bytes` as the wrapped
         // secret may judge its length by those bytes or by the declared field.
         let secret_length_rule = if reading.secret_to_end {
             length_rule_breaks(
                 secret_declared_wrong,
                 held(read, lengths.ext_end(), read.len() as u64)
-                    .map(|secret| secret.len() != x25519::WRAPPED_SECRET_LEN),
+                    .map(|secret| secret.len() != wrapped_secret_len),
             )
         } else {
             secret_declared_wrong.then_some(true)
@@ -693,31 +700,39 @@ fn reading_breaks(
         }
         match unlocked {
             Some(Unlocked::Opened(secret)) => {
-                let derived = <[u8; x25519::PRIVATE_KEY_SIZE]>::try_from(secret.as_slice())
-                    .ok()
-                    .map(|secret| {
-                        x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(secret))
-                            .to_bytes()
-                    });
-                if derived.is_none() || derived != public {
+                let derived = public_key_of(key_type, &secret);
+                if derived.is_none() || derived.as_deref() != public {
                     breaks.add(TypeRules, true);
                 }
             }
             Some(Unlocked::NotTried) => breaks.add(TypeRules, false),
             // Without the secret, a reader may still refuse public material no
-            // X25519 secret can produce: all zero or not canonical.
+            // secret of the type can produce.
             Some(Unlocked::Refused) | None => {
-                let underivable = public.is_some_and(|public| {
-                    x25519::is_zero_public_key(&public)
-                        || !x25519::is_canonical_public_key_encoding(&public)
-                });
-                if underivable {
+                if public.is_some_and(|public| breaks_public_key_rules(key_type, public)) {
                     breaks.add(TypeRules, false);
                 }
             }
         }
     }
     (breaks, type_name.map(<[u8]>::to_vec))
+}
+
+/// The public key `secret` yields for a key of `key_type`, or none when the
+/// secret has the wrong length for the type.
+fn public_key_of(key_type: KeyType, secret: &[u8]) -> Option<Vec<u8>> {
+    match key_type {
+        KeyType::X25519 => <[u8; x25519::PRIVATE_KEY_SIZE]>::try_from(secret)
+            .ok()
+            .map(|secret| {
+                x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(secret))
+                    .to_bytes()
+                    .to_vec()
+            }),
+        KeyType::X25519MlKem768 => <&[u8; x25519_mlkem768::PRIVATE_KEY_SIZE]>::try_from(secret)
+            .ok()
+            .map(|seed| x25519_mlkem768::public_key_from_seed(seed).to_vec()),
+    }
 }
 
 /// The cap a reader applies to the wrapped secret: the local cap of `caps` for

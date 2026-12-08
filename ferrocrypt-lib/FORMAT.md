@@ -6,7 +6,8 @@
 > living specification for independently versioned `.fcr`, FCA, public-key, and
 > private-key encodings; it does not have one umbrella wire-format version.
 >
-> FerroCrypt release `0.3.0` establishes the initial compatibility baseline.
+> FerroCrypt release `0.3.0` establishes the initial compatibility baseline,
+> and release `0.5.0` adds the `x25519-mlkem768` recipient and key type to it.
 > The four initial stored version bytes are all `0x01`, but they are independent
 > fields and may diverge. Public-key encoding version `0x01` and private-key
 > encoding version `0x01` both map to the byte-less logical key-pair suite
@@ -2705,8 +2706,13 @@ earlier baseline plus any newly promised formats or semantics:
 
 ```text
 0.3.0 baseline = initial supported formats and semantics
-0.4.0 baseline = 0.3.0 baseline + formats or semantics first promised by 0.4.0
+0.5.0 baseline = 0.3.0 baseline + formats or semantics first promised by 0.5.0
 ```
+
+FerroCrypt release `0.5.0` establishes **the `0.5.0` compatibility baseline**:
+the `0.3.0` baseline plus the native `x25519-mlkem768` recipient (§4.3), its
+public recipient (§7), and its `private.key` type (§8). It changes none of the
+four stored versions.
 
 A later release MUST NOT redefine the `0.3.0` compatibility baseline. An older
 reader is not required to understand a future incompatible version; the promise
@@ -3021,7 +3027,15 @@ append-only corpus content, and `baseline_id` identifies a compatibility
 promise (§11.4) the cases evidence. This publication is **the `0.3.0` frozen
 conformance corpus**.
 
-Revision 1 uses this repository layout:
+Corpus revision 2 appends the evidence of the `0.5.0` baseline:
+
+```text
+SCHEMA-VERSION  = 1
+CORPUS-REVISION = 2
+baseline_id     = 0.5.0
+```
+
+Revisions 1 and 2 use this repository layout:
 
 ```text
 testvectors/wire/
@@ -3167,6 +3181,12 @@ The initial `baselines.tsv` row is:
 0.3.0    0.3.0    -    1
 ```
 
+Revision 2 appends:
+
+```text
+0.5.0    0.5.0    0.3.0    2
+```
+
 A later baseline names its immediate parent and MUST be a superset of every
 ancestor. For a passphrase credential, `primary_ref` identifies the byte-exact
 passphrase and `secret_ref` is `-`. For a private-key credential, `primary_ref`
@@ -3223,6 +3243,8 @@ addresses the initial publication at:
 ```text
 https://github.com/alexylon/ferrocrypt/tree/v0.3.0/ferrocrypt-lib/testvectors/wire
 ```
+
+The stable `v0.5.0` tag addresses revision 2 at the same path.
 
 The compatibility baseline and frozen corpus are distinct. The baseline is the
 normative read-compatibility promise; the corpus is committed evidence that
@@ -3290,6 +3312,21 @@ reused operationally.
 | FCA content and extraction | Exact file contents, short content, trailing content, unsafe or unsupported entries, and representative extraction rejection classes without unsafe final output |
 | Resource policy | Structural maxima and configurable local caps for headers, recipients, KDFs, key files, manifests, paths, plaintext totals, and extension regions |
 
+**Minimum revision-2 evidence.** Corpus revision 2 MUST cover at least the
+following, under the limit profile `default-0.5.0` unless another profile is
+needed. That profile is `default-0.3.0` with `max_recipient_string_chars` set
+to 4,096, because the `default-0.3.0` value of 1,024 refuses every
+`x25519-mlkem768` recipient string (§7).
+
+| Area | Required evidence |
+|---|---|
+| Valid `.fcr` files | One `x25519-mlkem768` recipient; two, each opened by its own key; one beside an unknown ignorable recipient |
+| `x25519-mlkem768` recipient | Wrong private key; an `x25519` key given an `x25519-mlkem768` file and the reverse; `mlkem_ciphertext`, `x25519_ephemeral`, `wrap_nonce`, and `wrapped_file_key` each tampered alone; invalid body length; reserved and critical flags; all-zero and noncanonical `x25519_ephemeral` preflight; the small-order value given below as `x25519_ephemeral`, which produces an all-zero X25519 shared secret; and header-MAC tamper after successful unwrap |
+| Recipient framing | Illegal mixing with `x25519` in both orders and with `argon2id`, and one step-8 diagnostic class for both orders of a defective `argon2id` entry beside a defective `x25519-mlkem768` entry |
+| `.fcr` check order | The revision-1 evidence extended to the `x25519-mlkem768` step-8 check: its order against every other check that reports another class and that one file can break with it, and a defect of it after entries that already break the mixing rules and the aggregate header-MAC cap, and before more such entries |
+| `public.key` | A generated key; the same key with the most significant bit of its last byte set, with an all-zero `x25519_public_key`, and with an ML-KEM-768 coefficient not below the modulus; and material one byte short and one byte long |
+| `private.key` | Canonical openable file; wrong passphrase; a seed stored with another key's public material; and the `public_len` and `wrapped_secret_len` §8 fixes for this type, each one byte short and one byte long, through both readers |
+
 Where a row asks for files that fix the order of every two checks, two checks
 count only when their order can decide a report. If every file that breaks both
 also breaks a check ordered between them that reports the class of the earlier
@@ -3318,8 +3355,9 @@ evidences the order of the two checks, not either side of the cap it lowers.
 parser and a separate unlock: a case proving the `argon2id` recipient body
 applies §2.2 says nothing about the key file that stores the same `kdf_params`.
 
-The X25519 during-operation all-zero-shared-secret case MUST use this canonical,
-nonzero small-order ephemeral public value:
+The during-operation all-zero-shared-secret case of `x25519`, and that of
+`x25519-mlkem768` as its `x25519_ephemeral`, MUST use this canonical, nonzero
+small-order ephemeral public value:
 
 ```text
 e0 eb 7a 7c 3b 41 b8 ae 16 56 e3 fa f1 9f c4 6a
@@ -3392,7 +3430,7 @@ Implementations MAY claim conformance at one of these levels:
 | Level | Requirement |
 |---|---|
 | Core parser | Parses `.fcr` structure, recipient entries, TLV, and payload framing, but need not decrypt |
-| Native reader | Core parser plus native `argon2id` and `x25519` recipient opening |
+| Native reader | Core parser plus native `argon2id`, `x25519`, and, from the `0.5.0` baseline, `x25519-mlkem768` recipient opening |
 | Native writer | Native reader plus canonical native recipient writing |
 | Plugin-capable reader | Core parser plus external recipient implementations through the generic recipient-entry API |
 | Full implementation | Native reading/writing, plugin API, public/private keys, archive semantics, and all vectors |
@@ -3402,7 +3440,8 @@ that recipient type's required test vectors.
 
 A conforming implementation that claims the `0.3.0` compatibility baseline MUST
 pass every applicable invariant case and every asserted capability-relative
-case in corpus revision 1. A conforming FerroCrypt release MUST ship committed
+case in corpus revision 1. One that claims the `0.5.0` baseline MUST do the same
+for corpus revision 2. A conforming FerroCrypt release MUST ship committed
 vectors and publish its frozen corpus at a stable HTTPS URL. Vectors MUST cover
 valid and invalid `.fcr`, `public.key`, `private.key`, payload STREAM,
 recipient, TLV, KDF, prefix, and FCA cases, including archive-level and

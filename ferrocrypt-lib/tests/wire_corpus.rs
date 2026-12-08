@@ -21,9 +21,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use bech32::primitives::decode::CheckedHrpstring;
+use bech32::{Bech32, Checksum};
 use ferrocrypt::{
     ArchiveLimits, CryptoError, Decryptor, FormatDefect, HeaderReadLimits, KdfLimit, KeyReadLimits,
-    Passphrase, PrivateKey, ProgressEvent, PublicKey, UnsupportedVersion,
+    KeyType, Passphrase, PrivateKey, ProgressEvent, PublicKey, UnsupportedVersion,
     validate_private_key_file,
 };
 use ferrocrypt_test_support::wire_manifest::{
@@ -33,7 +35,7 @@ use ferrocrypt_test_support::wire_manifest::{
     sha3_hex, table_columns,
 };
 
-/// Capabilities this build supports beyond the `0.3.0` baseline. A
+/// Capabilities this build supports beyond the `0.5.0` baseline. A
 /// capability-relative case is asserted only while its capability is absent
 /// (`FORMAT.md` §12.2); FerroCrypt implements none of the future versions and
 /// types the corpus names, so the set is empty and every stored outcome is
@@ -43,7 +45,7 @@ const DECLARED_CAPABILITIES: &[&str] = &[];
 /// The compatibility baseline this build claims (`FORMAT.md` §11.4). Every
 /// case must be first required by it or one of its ancestors, because
 /// FerroCrypt must pass every case in the corpus it ships.
-const CLAIMED_BASELINE: &str = "0.3.0";
+const CLAIMED_BASELINE: &str = "0.5.0";
 
 fn corpus_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("testvectors/wire")
@@ -384,13 +386,28 @@ fn wire_corpus_manifests_are_well_formed() {
         }
     }
 
-    // The initial baseline row FORMAT.md §12.3 fixes for revision 1.
+    // The baseline rows FORMAT.md §12.3 fixes: the initial one of revision 1,
+    // and the `0.5.0` one of revision 2.
     let baselines = read_table(&root, "baselines.tsv");
-    assert_eq!(baselines.len(), 1, "revision 1 declares one baseline");
-    let baseline = &baselines[0];
-    assert_eq!(field(baseline, "baseline_id"), "0.3.0");
-    assert_eq!(field(baseline, "established_by_release"), "0.3.0");
-    assert_eq!(field(baseline, "parent_baseline_id"), "-");
+    let declared: Vec<[&str; 4]> = baselines
+        .iter()
+        .map(|row| {
+            [
+                "baseline_id",
+                "established_by_release",
+                "parent_baseline_id",
+                "introduced_in_corpus_revision",
+            ]
+            .map(|column| field(row, column))
+        })
+        .collect();
+    assert!(
+        declared.starts_with(&[
+            ["0.3.0", "0.3.0", "-", "1"],
+            ["0.5.0", "0.5.0", "0.3.0", "2"]
+        ]),
+        "baselines.tsv: {declared:?}"
+    );
 
     let class_table = read_table(&root, "diagnostic-classes.tsv");
     let credential_table = read_table(&root, "credentials.tsv");
@@ -1027,9 +1044,9 @@ fn run_action(
                 fs::read(path).expect("read decrypted output")
             }
         }),
-        "public_key_decode" => PublicKey::from_key_file_with_limits(artifact, limits().key)
-            .and_then(|key| key.to_x25519_bytes())
-            .map(|material| material.to_vec()),
+        "public_key_decode" => {
+            PublicKey::from_key_file_with_limits(artifact, limits().key).and_then(key_material)
+        }
         "private_key_validate" => validate_private_key_file(artifact).map(|()| Vec::new()),
         "private_key_open" => {
             let Credential::PrivateKey { unlock, .. } = credential else {
@@ -1038,12 +1055,48 @@ fn run_action(
             let limits = limits();
             PrivateKey::from_key_file(artifact, Passphrase::new(unlock.clone()))
                 .into_public_key_with_limits(limits.kdf, limits.key, ignore_progress)
-                .and_then(|key| key.to_x25519_bytes())
-                .map(|material| material.to_vec())
+                .and_then(key_material)
         }
         "stream_encrypt_kat" => return None,
         other => panic!("{case_id}: replay does not cover case type {other}"),
     })
+}
+
+/// BIP 173 Bech32 with the recipient-string ceiling of `FORMAT.md` §7 in place
+/// of the crate's 1,023, as the library decodes a recipient string.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum RecipientBech32 {}
+
+impl Checksum for RecipientBech32 {
+    type MidstateRepr = <Bech32 as Checksum>::MidstateRepr;
+    const CHECKSUM_LENGTH: usize = <Bech32 as Checksum>::CHECKSUM_LENGTH;
+    const CODE_LENGTH: usize = KeyReadLimits::RECIPIENT_STRING_CHARS_STRUCTURAL_MAX as usize;
+    const GENERATOR_SH: [Self::MidstateRepr; 5] = <Bech32 as Checksum>::GENERATOR_SH;
+    const TARGET_RESIDUE: Self::MidstateRepr = <Bech32 as Checksum>::TARGET_RESIDUE;
+}
+
+/// The key material of `key`, the record an accepted key case commits. The
+/// public API hands out the material of an X25519 key alone, so that of any
+/// other type is read from the key's recipient string: the typed payload
+/// `version(1) || type_name_len(2) || key_material_len(4) || type_name ||
+/// key_material || checksum(16)` of `FORMAT.md` §7.
+fn key_material(key: PublicKey) -> Result<Vec<u8>, CryptoError> {
+    if key.key_type() == KeyType::X25519 {
+        return key.to_x25519_bytes().map(|material| material.to_vec());
+    }
+
+    let recipient = key.to_recipient_string()?;
+    let payload: Vec<u8> = CheckedHrpstring::new::<RecipientBech32>(&recipient)
+        .expect("a canonical recipient string")
+        .byte_iter()
+        .collect();
+    let [_version, n0, n1, m0, m1, m2, m3, rest @ ..] = payload.as_slice() else {
+        panic!("a recipient payload holds its fixed fields");
+    };
+    let type_name_len = usize::from(u16::from_be_bytes([*n0, *n1]));
+    let material_len = u32::from_be_bytes([*m0, *m1, *m2, *m3]) as usize;
+
+    Ok(rest[type_name_len..][..material_len].to_vec())
 }
 
 /// Runs the action of case `row` on its committed artifact under `limits`,

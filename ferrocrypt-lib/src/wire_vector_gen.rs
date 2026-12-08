@@ -28,7 +28,9 @@
 //! anchors the publication to. From that tag the rows and bytes are
 //! append-only: a new case is appended under a higher `CORPUS_REVISION`, and
 //! `write_appended_table` refuses any edit to or withdrawal of a published
-//! row, which goes through `errata.tsv` instead.
+//! row, which goes through `errata.tsv` instead. Revision 2 appends the
+//! evidence of the `0.5.0` baseline: the `x25519-mlkem768` recipient and key
+//! type.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -51,9 +53,10 @@ use crate::format::{read_u16_be, read_u32_be, write_u16_be, write_u32_be};
 use crate::passphrase::Passphrase;
 use crate::recipient::RecipientEntry;
 use crate::recipient::name::TYPE_NAME_MAX_LEN;
-use crate::recipient::native::{argon2id, x25519};
+use crate::recipient::native::{argon2id, x25519, x25519_mlkem768};
 use crate::{
-    ArchiveLimits, CryptoError, HeaderReadLimits, KeyPairGenerator, KeyReadLimits, PublicKey,
+    ArchiveLimits, CryptoError, HeaderReadLimits, KeyPairGenerator, KeyReadLimits, KeyType,
+    PublicKey,
 };
 
 // ─── Corpus identity ───────────────────────────────────────────────────────
@@ -61,18 +64,45 @@ use crate::{
 /// Manifest grammar version written to `SCHEMA-VERSION` (`FORMAT.md` §12.3).
 const SCHEMA_VERSION: u32 = 1;
 
-/// Append-only content revision written to `CORPUS-REVISION`. Stays `1` until
-/// stable `0.3.0` is tagged; after the tag it increments whenever a row is
-/// appended.
-const CORPUS_REVISION: u32 = 1;
+/// Append-only content revision written to `CORPUS-REVISION`. It increments
+/// whenever a row is appended.
+const CORPUS_REVISION: u32 = 2;
 
-/// The compatibility baseline this publication evidences (`FORMAT.md` §11.4),
-/// and the one every revision-1 case is first required by: each exercises a
-/// rule the `0.3.0` baseline established.
-const BASELINE_ID: &str = "0.3.0";
+/// A compatibility baseline the corpus evidences (`FORMAT.md` §11.4), with the
+/// limit profile its cases name unless they need another.
+#[derive(Clone, Copy)]
+struct Baseline {
+    id: &'static str,
+    established_by_release: &'static str,
+    /// `-` for the initial baseline.
+    parent_id: &'static str,
+    default_limit_profile_id: &'static str,
+}
 
-/// Release that publishes every revision-1 row.
-const INTRODUCED_IN_RELEASE: &str = "0.3.0";
+/// The initial baseline, which every revision-1 case is first required by:
+/// each exercises a rule the `0.3.0` baseline established.
+const BASELINE_0_3_0: Baseline = Baseline {
+    id: "0.3.0",
+    established_by_release: "0.3.0",
+    parent_id: "-",
+    default_limit_profile_id: DEFAULT_LIMIT_PROFILE_ID,
+};
+
+/// The baseline that adds the `x25519-mlkem768` recipient and key type, which
+/// every case of [`write_x25519_mlkem768_cases`] is first required by.
+const BASELINE_0_5_0: Baseline = Baseline {
+    id: "0.5.0",
+    established_by_release: "0.5.0",
+    parent_id: BASELINE_0_3_0.id,
+    default_limit_profile_id: DEFAULT_0_5_0_LIMIT_PROFILE_ID,
+};
+
+/// Every baseline the corpus declares, each after its parent.
+const BASELINES: [Baseline; 2] = [BASELINE_0_3_0, BASELINE_0_5_0];
+
+/// Release that publishes the rows this revision appends. A published row
+/// keeps the release it was published with.
+const INTRODUCED_IN_RELEASE: &str = "0.5.0";
 
 /// Root seed for the deterministic RNG. Every draw derives from it through a
 /// per-case sub-seed, so regeneration is byte-identical.
@@ -270,6 +300,8 @@ struct CaseRow {
     case_id: String,
     case_type: &'static str,
     artifact_ref: String,
+    /// Set by [`Corpus::push_case`] from the baseline being written.
+    first_required_by_baseline: &'static str,
     construction: &'static str,
     parent_case_id: String,
     payload_transcript_kind: &'static str,
@@ -294,6 +326,7 @@ impl CaseRow {
             case_id: case_id.to_string(),
             case_type,
             artifact_ref: artifact_ref.to_string(),
+            first_required_by_baseline: "-",
             construction: "original",
             parent_case_id: "-".to_string(),
             // `fcr_decrypt` rows override this; every other case type keeps it.
@@ -407,6 +440,14 @@ fn limit_profile_for(case_type: &str) -> &'static str {
 /// build's default is higher, so that an `x25519-mlkem768` recipient string
 /// loads, and the frozen profile keeps its published value.
 const DEFAULT_PROFILE_RECIPIENT_STRING_CHARS: u32 = 1_024;
+
+/// `max_recipient_string_chars` under [`DEFAULT_0_5_0_LIMIT_PROFILE_ID`], the
+/// value `FORMAT.md` §12.3 publishes for it.
+const DEFAULT_0_5_0_PROFILE_RECIPIENT_STRING_CHARS: u32 = 4_096;
+
+/// The entry of the walk-order file that each `walk-order-` case damages, with
+/// as many entries before it as after it.
+const WALK_ORDER_DAMAGED_ENTRY: usize = 2;
 
 /// The `limit-profiles.tsv` row for [`DEFAULT_LIMIT_PROFILE_ID`], in the
 /// table's column order. The values are read from the defaults of the four
@@ -537,6 +578,12 @@ const RECIPIENT_STRING_MAXIMUM_LIMIT_PROFILE_ID: &str = "recipient-string-struct
 /// needs. Every other cap keeps its [`DEFAULT_LIMIT_PROFILE_ID`] value.
 const ZERO_RECIPIENT_STRING_CAP_LIMIT_PROFILE_ID: &str = "zero-recipient-string-cap";
 
+/// The limit profile the `0.5.0` baseline's cases name unless they need
+/// another: [`DEFAULT_LIMIT_PROFILE_ID`] with a recipient-string cap the
+/// 2,017-character recipient string of an `x25519-mlkem768` key stays within
+/// (`FORMAT.md` §7).
+const DEFAULT_0_5_0_LIMIT_PROFILE_ID: &str = "default-0.5.0";
+
 /// `max_tlv_value_bytes` under [`LOWERED_TLV_VALUE_LIMIT_PROFILE_ID`]: a region
 /// holding a value one byte past it stays far inside both region caps.
 const LOWERED_TLV_VALUE_CAP: u64 = 16;
@@ -591,6 +638,13 @@ fn derived_limit_profiles() -> Vec<(&'static str, Vec<(&'static str, u64)>)> {
         (
             ZERO_RECIPIENT_STRING_CAP_LIMIT_PROFILE_ID,
             vec![("max_recipient_string_chars", 0)],
+        ),
+        (
+            DEFAULT_0_5_0_LIMIT_PROFILE_ID,
+            vec![(
+                "max_recipient_string_chars",
+                u64::from(DEFAULT_0_5_0_PROFILE_RECIPIENT_STRING_CHARS),
+            )],
         ),
     ]
 }
@@ -789,6 +843,9 @@ struct Corpus {
     /// The limit profile every case pushed now is evaluated under, set only
     /// inside [`under_limit_profile`].
     active_limit_profile: Option<&'static str>,
+    /// The baseline every case pushed now is first required by, changed only
+    /// inside [`under_baseline`].
+    baseline: Baseline,
 }
 
 impl Corpus {
@@ -800,6 +857,7 @@ impl Corpus {
             origins: Vec::new(),
             classes: BTreeMap::new(),
             active_limit_profile: None,
+            baseline: BASELINE_0_3_0,
         }
     }
 
@@ -819,7 +877,11 @@ impl Corpus {
         relative_ref.to_string()
     }
 
-    fn push_case(&mut self, case: CaseRow) {
+    fn push_case(&mut self, mut case: CaseRow) {
+        case.first_required_by_baseline = self.baseline.id;
+        if case.limit_profile_id == DEFAULT_LIMIT_PROFILE_ID {
+            case.limit_profile_id = self.baseline.default_limit_profile_id;
+        }
         let case = match self.active_limit_profile {
             Some(profile_id) => case.limit_profile(profile_id),
             None => case,
@@ -859,6 +921,15 @@ fn under_limit_profile(
     corpus.active_limit_profile = Some(limit_profile_id);
     write(corpus);
     corpus.active_limit_profile = None;
+}
+
+/// Runs `write` with every case it pushes first required by `baseline`, and
+/// evaluated under that baseline's default limit profile unless the case names
+/// another.
+fn under_baseline(corpus: &mut Corpus, baseline: Baseline, write: impl FnOnce(&mut Corpus)) {
+    let outer = std::mem::replace(&mut corpus.baseline, baseline);
+    write(corpus);
+    corpus.baseline = outer;
 }
 
 /// SHA3-256 of the file a manifest reference names, or `-` when the reference
@@ -1231,11 +1302,12 @@ fn set_source_mode(path: &Path) {
 #[cfg(not(unix))]
 fn set_source_mode(_path: &Path) {}
 
-/// Generates one key pair with the fast test parameters and returns its
-/// `(public.key, private.key)` bytes.
-fn generate_key_pair() -> (Vec<u8>, Vec<u8>) {
+/// Generates one key pair of `key_type` with the fast test parameters and
+/// returns its `(public.key, private.key)` bytes.
+fn generate_key_pair(key_type: KeyType) -> (Vec<u8>, Vec<u8>) {
     let staging = tempfile::tempdir().expect("keygen staging dir");
     KeyPairGenerator::with_passphrase(corpus_passphrase())
+        .key_type(key_type)
         .kdf_params(KdfParams::test_fast_default())
         .write(staging.path(), |_| {})
         .expect("generate corpus key pair");
@@ -1288,12 +1360,12 @@ fn regenerate_wire_corpus_inner() {
     let sources = tempfile::tempdir().expect("source staging dir");
 
     write_credentials(&mut corpus);
-    let keys = write_key_artifacts(&mut corpus);
+    let keys = write_key_artifacts(&mut corpus, KeyType::X25519);
     let (base, x25519_base) = write_valid_fcr_cases(&mut corpus, sources.path(), &keys);
     write_prefix_cases(&mut corpus, &base);
     write_header_cases(&mut corpus, &base);
     write_header_maximum_cases(&mut corpus, sources.path(), &keys);
-    write_recipient_framing_cases(&mut corpus, sources.path(), &keys, &base);
+    let walk_order_base = write_recipient_framing_cases(&mut corpus, sources.path(), &keys, &base);
     write_argon2id_cases(&mut corpus, sources.path(), &base);
     write_x25519_cases(&mut corpus, &x25519_base);
     write_tlv_cases(&mut corpus, sources.path());
@@ -1304,13 +1376,24 @@ fn regenerate_wire_corpus_inner() {
     write_resource_policy_cases(&mut corpus, &keys);
     write_lowered_limit_cases(&mut corpus, sources.path(), &keys, &base);
     write_stream_kat_cases(&mut corpus);
+    // Corpus revision 2, after every row of revision 1, which keeps its place.
+    under_baseline(&mut corpus, BASELINE_0_5_0, |corpus| {
+        write_x25519_mlkem768_cases(
+            corpus,
+            sources.path(),
+            &keys,
+            &x25519_base,
+            &walk_order_base,
+        )
+    });
 
     emit(&corpus);
 }
 
-/// The two X25519 key pairs the corpus uses. Only a private half is an artifact
-/// in its own right, because `credentials.tsv` references it; the public halves
-/// are generation inputs committed only where a `public-key-*` case needs them.
+/// Two key pairs of one key type: the corpus has two X25519 pairs and two
+/// `x25519-mlkem768` pairs. Only a private half is an artifact in its own
+/// right, because `credentials.tsv` references it; the public halves are
+/// generation inputs committed only where a `public-key-*` case needs them.
 struct CorpusKeys {
     /// `public.key` file bytes.
     public_a: Vec<u8>,
@@ -1375,13 +1458,13 @@ fn private_key_open_case(
     case_id: &str,
     bytes: &[u8],
     credential_id: &str,
-    outcome: Result<[u8; 32], (&str, &str)>,
+    outcome: Result<&[u8], (&str, &str)>,
 ) {
     let row = private_key_open_row(corpus, case_id, bytes, credential_id);
     let row = match outcome {
         Ok(material) => {
             let expected_ref =
-                corpus.write_ref(&format!("expected/private-key/{case_id}.bin"), &material);
+                corpus.write_ref(&format!("expected/private-key/{case_id}.bin"), material);
             row.accept(&expected_ref)
         }
         Err((condition, class)) => row.reject(condition, class),
@@ -1389,13 +1472,18 @@ fn private_key_open_case(
     corpus.push_case(row);
 }
 
-/// Generates the two corpus key pairs, commits their bytes, and registers the
-/// private-key credentials that reference them.
-fn write_key_artifacts(corpus: &mut Corpus) -> CorpusKeys {
+/// Generates the two corpus key pairs of `key_type`, commits their bytes, and
+/// registers the private-key credentials that reference them. Recipients `a`
+/// and `b` are X25519 keys, and `pq-a` and `pq-b` `x25519-mlkem768` keys.
+fn write_key_artifacts(corpus: &mut Corpus, key_type: KeyType) -> CorpusKeys {
+    let prefix = match key_type {
+        KeyType::X25519 => "",
+        KeyType::X25519MlKem768 => "pq-",
+    };
     let mut refs = Vec::new();
-    for label in ["a", "b"] {
+    for label in ["a", "b"].map(|label| format!("{prefix}{label}")) {
         let _scope = case_scope(&format!("private-key-{label}"));
-        let (public, private) = generate_key_pair();
+        let (public, private) = generate_key_pair(key_type);
         let private_ref = corpus.write_ref(
             &format!("artifacts/private-key/recipient-{label}.private.key"),
             &private,
@@ -1406,9 +1494,9 @@ fn write_key_artifacts(corpus: &mut Corpus) -> CorpusKeys {
             primary_ref: private_ref.clone(),
             secret_ref: "credentials/passphrase-main.txt".to_string(),
         });
-        if label == "a" {
+        if refs.is_empty() {
             corpus.push_credential(CredentialRow {
-                credential_id: "private-key-a-wrong-unlock".to_string(),
+                credential_id: format!("private-key-{label}-wrong-unlock"),
                 kind: "private_key",
                 primary_ref: private_ref.clone(),
                 secret_ref: "credentials/passphrase-wrong.txt".to_string(),
@@ -1853,12 +1941,17 @@ fn emit(corpus: &Corpus) {
         "baselines.tsv",
         "baseline_id",
         table_columns("baselines.tsv"),
-        vec![vec![
-            BASELINE_ID.to_string(),
-            INTRODUCED_IN_RELEASE.to_string(),
-            "-".to_string(),
-            CORPUS_REVISION.to_string(),
-        ]],
+        BASELINES
+            .iter()
+            .map(|baseline| {
+                vec![
+                    baseline.id.to_string(),
+                    baseline.established_by_release.to_string(),
+                    baseline.parent_id.to_string(),
+                    CORPUS_REVISION.to_string(),
+                ]
+            })
+            .collect(),
     );
 
     let mut class_rows = Vec::new();
@@ -1951,7 +2044,7 @@ fn emit(corpus: &Corpus) {
                     c.case_type.to_string(),
                     c.artifact_ref.clone(),
                     digest_of_ref(root, &c.artifact_ref),
-                    BASELINE_ID.to_string(),
+                    c.first_required_by_baseline.to_string(),
                     INTRODUCED_IN_RELEASE.to_string(),
                     CORPUS_REVISION.to_string(),
                     c.construction.to_string(),
@@ -3227,12 +3320,14 @@ fn unknown_entry(critical: bool) -> RecipientEntry {
 
 // ─── Recipient framing ─────────────────────────────────────────────────────
 
+/// Writes the recipient-framing cases and returns the file of
+/// [`write_walk_order_cases`].
 fn write_recipient_framing_cases(
     corpus: &mut Corpus,
     sources: &Path,
     keys: &CorpusKeys,
     base: &MutationBase,
-) {
+) -> MutationBase {
     // Framing mutations of the single-entry passphrase artifact. The entry
     // header is `type_name_len(2) || recipient_flags(2) || body_len(4)`.
     mutate_fcr(
@@ -3492,7 +3587,7 @@ fn write_recipient_framing_cases(
     }
 
     write_recipient_check_order_cases(corpus, sources, keys, base);
-    write_walk_order_cases(corpus, sources);
+    write_walk_order_cases(corpus, sources)
 }
 
 /// The start of the ID of every case [`write_walk_order_cases`] writes, by
@@ -3510,8 +3605,8 @@ pub(crate) const WALK_ORDER_CASE_PREFIX: &str = "walk-order-";
 /// back, so a defect that stops the walk, or that the walk finds past the last
 /// entry, needs no entries after it. A body over the default cap reports the
 /// class of the work cap, so its file breaks the mixing rules alone, under the
-/// default caps.
-fn write_walk_order_cases(corpus: &mut Corpus, sources: &Path) {
+/// default caps. Returns the file of five `argon2id` entries.
+fn write_walk_order_cases(corpus: &mut Corpus, sources: &Path) -> MutationBase {
     use crate::recipient::entry::{
         ENTRY_BODY_LEN_OFFSET, ENTRY_HEADER_SIZE, ENTRY_RECIPIENT_FLAGS_OFFSET,
         ENTRY_TYPE_NAME_LEN_OFFSET,
@@ -3519,13 +3614,11 @@ fn write_walk_order_cases(corpus: &mut Corpus, sources: &Path) {
 
     let first_case = corpus.cases.len();
 
-    /// The damaged entry, with as many entries before it as after it.
-    const MIDDLE: usize = 2;
     let condition = |defect: &str| {
         format!("argon2id_mixed_and_header_mac_work_above_local_cap_before_{defect}")
     };
     let edit_middle = |edit: fn(&mut RecipientEntry)| {
-        Box::new(move |b: &mut Vec<u8>| edit_entry(b, MIDDLE, edit))
+        Box::new(move |b: &mut Vec<u8>| edit_entry(b, WALK_ORDER_DAMAGED_ENTRY, edit))
     };
     let mut mixed = None;
     under_limit_profile(corpus, LOWERED_HEADER_MAC_WORK_LIMIT_PROFILE_ID, |corpus| {
@@ -3539,7 +3632,11 @@ fn write_walk_order_cases(corpus: &mut Corpus, sources: &Path) {
                 "argon2id_mixed_with_other_entries_and_header_mac_work_above_local_cap",
                 "incompatible_recipients",
             ),
-            &|file_key| (0..=2 * MIDDLE).map(|_| argon2id_entry(file_key)).collect(),
+            &|file_key| {
+                (0..=2 * WALK_ORDER_DAMAGED_ENTRY)
+                    .map(|_| argon2id_entry(file_key))
+                    .collect()
+            },
             &no_extension,
         );
         let header_len = be_u32_at(&base.bytes, OFF_HEADER_LEN) as usize;
@@ -3554,7 +3651,9 @@ fn write_walk_order_cases(corpus: &mut Corpus, sources: &Path) {
         // type, which no reader implements, so the case is invariant.
         let case_id = "walk-order-unknown-critical-before-mixing-and-cap";
         let row = mutated_fcr_row(corpus, &base, case_id, "passphrase-main", |b| {
-            edit_entry(b, MIDDLE, |entry| *entry = unknown_entry(true))
+            edit_entry(b, WALK_ORDER_DAMAGED_ENTRY, |entry| {
+                *entry = unknown_entry(true)
+            })
         });
         corpus.push_case(
             row.capability_if_any(recipient_type_capability(UNKNOWN_RECIPIENT_TYPE).as_deref())
@@ -3564,7 +3663,7 @@ fn write_walk_order_cases(corpus: &mut Corpus, sources: &Path) {
                 ),
         );
 
-        let middle = |b: &[u8]| entry_offset(b, MIDDLE);
+        let middle = |b: &[u8]| entry_offset(b, WALK_ORDER_DAMAGED_ENTRY);
         let mutations: [ByteMutationCase; 10] = [
             (
                 "walk-order-type-name-len-before-mixing-and-cap",
@@ -3693,7 +3792,7 @@ fn write_walk_order_cases(corpus: &mut Corpus, sources: &Path) {
         "argon2id_mixed_before_entry_body_len_above_default_cap",
         "resource_cap_exceeded",
         |b| {
-            edit_entry(b, MIDDLE, |entry| {
+            edit_entry(b, WALK_ORDER_DAMAGED_ENTRY, |entry| {
                 *entry = unknown_entry(false);
                 let cap = crate::HeaderReadLimits::RECIPIENT_BODY_LEN_DEFAULT as usize;
                 entry.body.resize(cap + 1, FILLER);
@@ -3706,6 +3805,7 @@ fn write_walk_order_cases(corpus: &mut Corpus, sources: &Path) {
             .all(|case| case.case_id.starts_with(WALK_ORDER_CASE_PREFIX)),
         "every walk-order case ID starts with {WALK_ORDER_CASE_PREFIX}"
     );
+    mixed
 }
 
 /// Rewrites recipient entry `index` of a `.fcr` through `edit`, which may give
@@ -4441,6 +4541,655 @@ fn write_x25519_cases(corpus: &mut Corpus, base: &MutationBase) {
     );
 }
 
+// ─── `x25519-mlkem768` (corpus revision 2) ──────────────────────────────────
+
+/// Offset of `x25519_ephemeral`, the X25519 value that ends the X-Wing
+/// ciphertext, in an `x25519-mlkem768` body (`FORMAT.md` §2.5 and §4.3).
+pub(crate) const X25519_MLKEM768_EPHEMERAL_OFFSET: usize =
+    x25519_mlkem768::CIPHERTEXT_OFFSET + x25519_mlkem768::CIPHERTEXT_SIZE - x25519::PUBLIC_KEY_SIZE;
+
+/// The key material of the `public.key` whose bytes are `public_key_file`.
+fn public_key_material(public_key_file: &[u8]) -> Vec<u8> {
+    let text = std::str::from_utf8(public_key_file).expect("public.key is UTF-8");
+    crate::key::public::decode_recipient_string(
+        text.trim_end_matches('\n'),
+        KeyReadLimits::RECIPIENT_STRING_CHARS_STRUCTURAL_MAX as usize,
+    )
+    .expect("public.key holds a canonical recipient string")
+    .key_material
+}
+
+/// Wraps `file_key` for the `x25519-mlkem768` recipient whose `public.key`
+/// bytes are `public_key_file`.
+fn x25519_mlkem768_entry(public_key_file: &[u8], file_key: &FileKey) -> RecipientEntry {
+    let public: [u8; x25519_mlkem768::PUBLIC_KEY_SIZE] = public_key_material(public_key_file)
+        .try_into()
+        .expect("an x25519-mlkem768 public key");
+    let body = x25519_mlkem768::wrap(file_key, &public).expect("wrap x25519-mlkem768 recipient");
+    RecipientEntry {
+        type_name: x25519_mlkem768::TYPE_NAME.to_string(),
+        recipient_flags: 0,
+        body: body.to_vec(),
+    }
+}
+
+/// Zeroes the `x25519_ephemeral` of an `x25519-mlkem768` body, which the §4.3
+/// preflight refuses.
+fn zero_x25519_mlkem768_ephemeral(entry: &mut RecipientEntry) {
+    let at = X25519_MLKEM768_EPHEMERAL_OFFSET;
+    entry.body[at..at + x25519::PUBLIC_KEY_SIZE].fill(0);
+}
+
+/// The evidence of the `0.5.0` baseline, which adds the `x25519-mlkem768`
+/// recipient and key type (`FORMAT.md` §4.3, §7, and §8): its two key pairs,
+/// then its `.fcr`, `public.key`, and `private.key` cases. `x25519_base` is the
+/// single-recipient X25519 file, and `walk_order_base` the file of
+/// [`write_walk_order_cases`].
+fn write_x25519_mlkem768_cases(
+    corpus: &mut Corpus,
+    sources: &Path,
+    x25519_keys: &CorpusKeys,
+    x25519_base: &MutationBase,
+    walk_order_base: &MutationBase,
+) {
+    let keys = write_key_artifacts(corpus, KeyType::X25519MlKem768);
+    let base = write_x25519_mlkem768_fcr_cases(corpus, sources, &keys);
+    write_x25519_mlkem768_body_cases(corpus, &base, x25519_base);
+    write_x25519_mlkem768_order_cases(corpus, sources, x25519_keys, &keys, walk_order_base);
+    write_x25519_mlkem768_public_key_cases(corpus, &keys);
+    write_x25519_mlkem768_private_key_cases(corpus, &keys);
+}
+
+/// Writes the accepted `x25519-mlkem768` files and returns the single-recipient
+/// one, which the body cases mutate.
+fn write_x25519_mlkem768_fcr_cases(
+    corpus: &mut Corpus,
+    sources: &Path,
+    keys: &CorpusKeys,
+) -> MutationBase {
+    let scope = case_scope("fcr-x25519-mlkem768-single");
+    let source = write_source(sources, SOURCE_FILE_NAME, 4096);
+    let file_key = FileKey::generate().expect("file key");
+    let entries = [x25519_mlkem768_entry(&keys.public_a, &file_key)];
+    let built = build_fcr(&source, &file_key, &entries, b"").expect("build x25519-mlkem768 fcr");
+    let base = MutationBase {
+        case_id: "fcr-x25519-mlkem768-single".to_string(),
+        origin_id: "origin-x25519-mlkem768-single".to_string(),
+        bytes: built.bytes.clone(),
+    };
+    accept_fcr_case(
+        corpus,
+        &base.case_id,
+        &base.origin_id,
+        "private-key-pq-a",
+        &source,
+        built,
+    );
+
+    // Both keys open the same file, so the corpus carries one case per
+    // credential over one artifact.
+    drop(scope);
+    let scope = case_scope("fcr-x25519-mlkem768-multi-first");
+    let file_key = FileKey::generate().expect("file key");
+    let entries = [
+        x25519_mlkem768_entry(&keys.public_a, &file_key),
+        x25519_mlkem768_entry(&keys.public_b, &file_key),
+    ];
+    let built = build_fcr(&source, &file_key, &entries, b"").expect("build multi-recipient fcr");
+    let multi_bytes = built.bytes.clone();
+    accept_fcr_case(
+        corpus,
+        "fcr-x25519-mlkem768-multi-first",
+        "origin-x25519-mlkem768-multi",
+        "private-key-pq-a",
+        &source,
+        built,
+    );
+    drop(scope);
+    let artifact_ref = corpus.write_ref(
+        "artifacts/fcr/fcr-x25519-mlkem768-multi-second.fcr",
+        &multi_bytes,
+    );
+    let expected_ref = corpus.write_ref(
+        "expected/plaintext/fcr-x25519-mlkem768-multi-second.bin",
+        &fs::read(&source).expect("read source"),
+    );
+    corpus.push_case(
+        CaseRow::fcr("fcr-x25519-mlkem768-multi-second", &artifact_ref)
+            .origin("origin-x25519-mlkem768-multi")
+            .credential("private-key-pq-b")
+            .accept(&expected_ref),
+    );
+
+    // An unknown entry that is not critical is skipped, and the file opens
+    // through the entry after it (`FORMAT.md` §3.7).
+    let _scope = case_scope("fcr-x25519-mlkem768-beside-unknown-ignorable");
+    let source = write_source(sources, SOURCE_FILE_NAME, 64);
+    let file_key = FileKey::generate().expect("file key");
+    let entries = [
+        unknown_entry(false),
+        x25519_mlkem768_entry(&keys.public_a, &file_key),
+    ];
+    let built = build_fcr_with_entries(&source, &file_key, &entries, b"");
+    accept_fcr_case(
+        corpus,
+        "fcr-x25519-mlkem768-beside-unknown-ignorable",
+        "origin-x25519-mlkem768-beside-unknown-ignorable",
+        "private-key-pq-a",
+        &source,
+        built,
+    );
+
+    base
+}
+
+/// The `x25519-mlkem768` vectors `FORMAT.md` §4.3 asks for that change one
+/// file's credential or bytes: a wrong key, a key of the other type, each
+/// authenticated field tampered, the `x25519_ephemeral` rules, the length and
+/// flags, and the header MAC.
+fn write_x25519_mlkem768_body_cases(
+    corpus: &mut Corpus,
+    base: &MutationBase,
+    x25519_base: &MutationBase,
+) {
+    let ciphertext = body_offset(x25519_mlkem768::TYPE_NAME) + x25519_mlkem768::CIPHERTEXT_OFFSET;
+    let ephemeral = body_offset(x25519_mlkem768::TYPE_NAME) + X25519_MLKEM768_EPHEMERAL_OFFSET;
+    let nonce = ephemeral + x25519::PUBLIC_KEY_SIZE;
+    let wrapped = nonce + WRAP_NONCE_SIZE;
+
+    recredential_case(
+        corpus,
+        base,
+        "x25519-mlkem768-wrong-private-key",
+        "private-key-pq-b",
+        "x25519_mlkem768_recipient_key_does_not_open_any_slot",
+        "recipient_unwrap_failed",
+    );
+    // A private key tries the entries of its own type only, so a key of the
+    // other type finds none to open.
+    recredential_case(
+        corpus,
+        base,
+        "x25519-mlkem768-given-x25519-private-key",
+        "private-key-a",
+        "x25519_mlkem768_recipient_given_x25519_private_key",
+        "recipient_unwrap_failed",
+    );
+    recredential_case(
+        corpus,
+        x25519_base,
+        "x25519-given-x25519-mlkem768-private-key",
+        "private-key-pq-a",
+        "x25519_recipient_given_x25519_mlkem768_private_key",
+        "recipient_unwrap_failed",
+    );
+
+    // Each authenticated body field tampered on its own, both parts of the
+    // X-Wing ciphertext included. Decapsulation never fails, so a changed
+    // ciphertext gives another shared secret, which the AEAD refuses. Byte 0
+    // of `x25519_ephemeral` keeps the §2.4 canonical encoding, so the case
+    // isolates the key agreement rather than the encoding rule.
+    for (case_id, offset, condition) in [
+        (
+            "x25519-mlkem768-tamper-mlkem-ciphertext",
+            ciphertext,
+            "x25519_mlkem768_mlkem_ciphertext_modified",
+        ),
+        (
+            "x25519-mlkem768-tamper-ephemeral",
+            ephemeral,
+            "x25519_mlkem768_ephemeral_modified",
+        ),
+        (
+            "x25519-mlkem768-tamper-wrap-nonce",
+            nonce,
+            "x25519_mlkem768_wrap_nonce_modified",
+        ),
+        (
+            "x25519-mlkem768-tamper-wrapped-file-key",
+            wrapped,
+            "x25519_mlkem768_wrapped_file_key_modified",
+        ),
+    ] {
+        mutate_fcr(
+            corpus,
+            base,
+            case_id,
+            "private-key-pq-a",
+            condition,
+            "recipient_unwrap_failed",
+            |b| b[offset] ^= 0x01,
+        );
+    }
+
+    mutate_fcr(
+        corpus,
+        base,
+        "x25519-mlkem768-ephemeral-all-zero",
+        "private-key-pq-a",
+        "x25519_mlkem768_ephemeral_all_zero",
+        "malformed_recipient_entry",
+        |b| b[ephemeral..ephemeral + x25519::PUBLIC_KEY_SIZE].fill(0),
+    );
+    mutate_fcr(
+        corpus,
+        base,
+        "x25519-mlkem768-ephemeral-noncanonical",
+        "private-key-pq-a",
+        "x25519_mlkem768_ephemeral_not_canonical_encoding",
+        "malformed_recipient_entry",
+        |b| b[ephemeral + x25519::PUBLIC_KEY_SIZE - 1] |= 0x80,
+    );
+    // The value of the `x25519` case: it passes the preflight, and the
+    // decapsulation finds the all-zero X25519 shared secret.
+    mutate_fcr(
+        corpus,
+        base,
+        "x25519-mlkem768-small-order-ephemeral",
+        "private-key-pq-a",
+        "x25519_all_zero_shared_secret",
+        "malformed_recipient_entry",
+        |b| {
+            b[ephemeral..ephemeral + x25519::PUBLIC_KEY_SIZE]
+                .copy_from_slice(&SMALL_ORDER_EPHEMERAL)
+        },
+    );
+
+    mutate_fcr(
+        corpus,
+        base,
+        "x25519-mlkem768-body-len-invalid",
+        "private-key-pq-a",
+        "x25519_mlkem768_body_length_not_1192",
+        "malformed_recipient_entry",
+        |b| remove_first_entry_body_byte(b, wrapped),
+    );
+    mutate_fcr(
+        corpus,
+        base,
+        "x25519-mlkem768-reserved-flag-set",
+        "private-key-pq-a",
+        "x25519_mlkem768_reserved_flag_bit_nonzero",
+        "recipient_flags_reserved",
+        |b| write_u16_be(b, OFF_FIRST_ENTRY_FLAGS, 1 << 14),
+    );
+    mutate_fcr(
+        corpus,
+        base,
+        "x25519-mlkem768-critical-flag-set",
+        "private-key-pq-a",
+        "x25519_mlkem768_native_entry_flags_nonzero",
+        "malformed_recipient_entry",
+        |b| {
+            write_u16_be(
+                b,
+                OFF_FIRST_ENTRY_FLAGS,
+                crate::recipient::entry::RECIPIENT_FLAG_CRITICAL,
+            )
+        },
+    );
+    mutate_fcr(
+        corpus,
+        base,
+        "x25519-mlkem768-header-mac-tamper",
+        "private-key-pq-a",
+        "header_mac_tag_modified",
+        "header_authentication_failed",
+        |b| modify_header_mac(b),
+    );
+}
+
+/// The `x25519-mlkem768` mixing rules (`FORMAT.md` §4.3), and the place of its
+/// step-8 content check in the `.fcr` check order of §12.3: after the
+/// `argon2id` one by registry index, in either entry order, before the mixing
+/// rules, and before them and the header-MAC work cap for a reader that makes
+/// those on the entries it has met so far.
+fn write_x25519_mlkem768_order_cases(
+    corpus: &mut Corpus,
+    sources: &Path,
+    x25519_keys: &CorpusKeys,
+    keys: &CorpusKeys,
+    walk_order_base: &MutationBase,
+) {
+    for (case_id, condition_id, x25519_mlkem768_first, credential_id) in [
+        (
+            "recipient-illegal-mixing-x25519-mlkem768-and-x25519",
+            "x25519_mlkem768_mixed_with_x25519_x25519_mlkem768_first",
+            true,
+            "private-key-pq-a",
+        ),
+        (
+            "recipient-illegal-mixing-x25519-and-x25519-mlkem768",
+            "x25519_mlkem768_mixed_with_x25519_x25519_first",
+            false,
+            "private-key-a",
+        ),
+    ] {
+        seeded_crafted_reject_case(
+            corpus,
+            sources,
+            case_id,
+            credential_id,
+            None,
+            (condition_id, "incompatible_recipients"),
+            &|file_key| {
+                let x25519 = x25519_entry(&x25519_keys.public_a, file_key);
+                let postquantum = x25519_mlkem768_entry(&keys.public_a, file_key);
+                if x25519_mlkem768_first {
+                    vec![postquantum, x25519]
+                } else {
+                    vec![x25519, postquantum]
+                }
+            },
+            &no_extension,
+        );
+    }
+    seeded_crafted_reject_case(
+        corpus,
+        sources,
+        "recipient-illegal-mixing-argon2id-and-x25519-mlkem768",
+        "passphrase-main",
+        None,
+        (
+            "argon2id_mixed_with_another_recipient",
+            "incompatible_recipients",
+        ),
+        &|file_key| {
+            vec![
+                argon2id_entry(file_key),
+                x25519_mlkem768_entry(&keys.public_a, file_key),
+            ]
+        },
+        &no_extension,
+    );
+
+    // §3.7 step 8 settles between recipient types on the §4 registry index,
+    // whatever the order of the entries.
+    for (case_id, condition_id, argon2id_first) in [
+        (
+            "recipient-step8-order-argon2id-and-x25519-mlkem768-argon2id-first",
+            "argon2id_kdf_invalid_and_x25519_mlkem768_ephemeral_zero_argon2id_first",
+            true,
+        ),
+        (
+            "recipient-step8-order-argon2id-and-x25519-mlkem768-x25519-mlkem768-first",
+            "argon2id_kdf_invalid_and_x25519_mlkem768_ephemeral_zero_x25519_mlkem768_first",
+            false,
+        ),
+    ] {
+        seeded_crafted_reject_case(
+            corpus,
+            sources,
+            case_id,
+            "passphrase-main",
+            None,
+            (condition_id, "invalid_kdf_parameters"),
+            &|file_key| {
+                let argon2id =
+                    argon2id_entry_with_kdf_params(file_key, &kdf_params_without_lanes());
+                let mut postquantum = x25519_mlkem768_entry(&keys.public_a, file_key);
+                zero_x25519_mlkem768_ephemeral(&mut postquantum);
+                if argon2id_first {
+                    vec![argon2id, postquantum]
+                } else {
+                    vec![postquantum, argon2id]
+                }
+            },
+            &no_extension,
+        );
+    }
+
+    seeded_crafted_reject_case(
+        corpus,
+        sources,
+        "recipient-order-x25519-mlkem768-content-before-mixing",
+        "private-key-pq-a",
+        None,
+        (
+            "x25519_mlkem768_ephemeral_all_zero_and_mixed_with_x25519",
+            "malformed_recipient_entry",
+        ),
+        &|file_key| {
+            let mut postquantum = x25519_mlkem768_entry(&keys.public_a, file_key);
+            zero_x25519_mlkem768_ephemeral(&mut postquantum);
+            vec![x25519_entry(&x25519_keys.public_a, file_key), postquantum]
+        },
+        &no_extension,
+    );
+
+    under_limit_profile(corpus, LOWERED_HEADER_MAC_WORK_LIMIT_PROFILE_ID, |corpus| {
+        mutate_fcr(
+            corpus,
+            walk_order_base,
+            "walk-order-x25519-mlkem768-ephemeral-before-mixing-and-cap",
+            "passphrase-main",
+            "argon2id_mixed_and_header_mac_work_above_local_cap_before_x25519_mlkem768_ephemeral_all_zero",
+            "malformed_recipient_entry",
+            |b| {
+                edit_entry(b, WALK_ORDER_DAMAGED_ENTRY, |entry| {
+                    *entry = RecipientEntry {
+                        type_name: x25519_mlkem768::TYPE_NAME.to_string(),
+                        recipient_flags: 0,
+                        body: vec![FILLER; x25519_mlkem768::BODY_LENGTH],
+                    };
+                    zero_x25519_mlkem768_ephemeral(entry);
+                })
+            },
+        );
+    });
+}
+
+/// The native X-Wing public-recipient vectors of `FORMAT.md` §7: a generated
+/// key; the same key with the most significant bit of its last byte set, with
+/// an all-zero `x25519_public_key`, and with an ML-KEM-768 coefficient not
+/// below the modulus; and material one byte short and one byte long.
+fn write_x25519_mlkem768_public_key_cases(corpus: &mut Corpus, keys: &CorpusKeys) {
+    use crate::key::public::encode_recipient_string_unchecked;
+    use x25519_mlkem768::PUBLIC_KEY_SIZE;
+
+    let material = public_key_material(&keys.public_a);
+    public_key_case(
+        corpus,
+        "public-key-x25519-mlkem768-canonical",
+        &keys.public_a,
+        Ok(&material),
+    );
+
+    let mut high_bit_set = material.clone();
+    high_bit_set[PUBLIC_KEY_SIZE - 1] |= 0x80;
+    let mut x25519_zero = material.clone();
+    x25519_zero[PUBLIC_KEY_SIZE - x25519::PUBLIC_KEY_SIZE..].fill(0);
+    // ML-KEM-768 packs its coefficients in 12 bits each, little-endian, so the
+    // first is byte 0 and the low four bits of byte 1. All twelve bits set give
+    // 4,095, above the modulus 3,329.
+    let mut coefficient_above_modulus = material.clone();
+    coefficient_above_modulus[0] = 0xFF;
+    coefficient_above_modulus[1] |= 0x0F;
+    let short = material[..PUBLIC_KEY_SIZE - 1].to_vec();
+    let long = [material.as_slice(), &[FILLER]].concat();
+    for (case_id, material, condition) in [
+        (
+            "public-key-x25519-mlkem768-x25519-high-bit-set",
+            high_bit_set,
+            "x25519_mlkem768_public_key_x25519_high_bit_not_masked",
+        ),
+        (
+            "public-key-x25519-mlkem768-x25519-all-zero",
+            x25519_zero,
+            "x25519_mlkem768_public_key_x25519_all_zero",
+        ),
+        (
+            "public-key-x25519-mlkem768-mlkem-coefficient-above-modulus",
+            coefficient_above_modulus,
+            "x25519_mlkem768_public_key_mlkem_coefficient_not_below_modulus",
+        ),
+        (
+            "public-key-x25519-mlkem768-material-short",
+            short,
+            "x25519_mlkem768_public_key_material_not_1216_bytes",
+        ),
+        (
+            "public-key-x25519-mlkem768-material-long",
+            long,
+            "x25519_mlkem768_public_key_material_not_1216_bytes",
+        ),
+    ] {
+        let text = encode_recipient_string_unchecked(x25519_mlkem768::TYPE_NAME, &material)
+            .expect("encode x25519-mlkem768 material");
+        public_key_case(
+            corpus,
+            case_id,
+            format!("{text}\n").as_bytes(),
+            Err((condition, "malformed_public_key")),
+        );
+    }
+}
+
+/// The `FORMAT.md` §8 rules of an `x25519-mlkem768` `private.key`: the
+/// canonical file opens to its public key, a wrong passphrase does not unlock
+/// it, a seed stored with another key's public half is refused, and so is each
+/// length §8 fixes, one byte short and one byte long, through each reader.
+fn write_x25519_mlkem768_private_key_cases(corpus: &mut Corpus, keys: &CorpusKeys) {
+    use crate::key::private::{PUBLIC_LEN_OFFSET, WRAPPED_SECRET_LEN_OFFSET};
+    use crate::recipient::native::{OpenedKeyFile, open_key_file};
+    use x25519_mlkem768::{PRIVATE_KEY_SIZE, PUBLIC_KEY_SIZE, TYPE_NAME, WRAPPED_SECRET_LEN};
+
+    let path = corpus.root.join(&keys.private_a);
+    let canonical = fs::read(&path).expect("read private key");
+    let opened = open_key_file(
+        &path,
+        &corpus_passphrase(),
+        None,
+        KeyReadLimits::default(),
+        &|_| {},
+    )
+    .expect("open the corpus private key");
+    let OpenedKeyFile::X25519MlKem768(opened) = opened else {
+        panic!("the key of recipient pq-a is an x25519-mlkem768 key")
+    };
+
+    private_key_open_case(
+        corpus,
+        "private-key-open-x25519-mlkem768-canonical",
+        &canonical,
+        "private-key-pq-a",
+        Ok(opened.public.as_slice()),
+    );
+    private_key_open_case(
+        corpus,
+        "private-key-x25519-mlkem768-wrong-passphrase",
+        &canonical,
+        "private-key-pq-a-wrong-unlock",
+        Err((
+            "private_key_wrong_unlock_passphrase",
+            "private_key_unlock_failed",
+        )),
+    );
+
+    // A reader expands the seed and refuses a file whose stored public key is
+    // another one, although the AEAD authenticated both halves.
+    let case_id = "private-key-x25519-mlkem768-public-secret-mismatch";
+    let mismatched = seal_private_key_for_case(
+        case_id,
+        TYPE_NAME,
+        opened.secret.as_slice(),
+        &public_key_material(&keys.public_b),
+        b"",
+    );
+    private_key_open_case(
+        corpus,
+        case_id,
+        &mismatched,
+        "private-key-pq-a",
+        Err((
+            "private_key_public_material_not_derived_from_secret",
+            "malformed_private_key",
+        )),
+    );
+
+    // The lengths §8 fixes for this type, 1,216 bytes of public material and a
+    // 48-byte wrapped secret, each one byte short and one byte long:
+    // validation reads them from the length fields, with each region filled to
+    // match, and the unlock from a file sealed with material of that length.
+    let public = opened.public.as_slice();
+    let secret = opened.secret.as_slice();
+    let public_long = [public, &[FILLER]].concat();
+    let secret_long = [secret, &[FILLER]].concat();
+    let public_condition = "private_key_x25519_mlkem768_public_material_not_1216_bytes";
+    let secret_condition = "private_key_x25519_mlkem768_secret_material_not_32_bytes";
+    for (suffix, len_offset, region_len, secret_material, public_material, condition) in [
+        (
+            "public-len-short",
+            PUBLIC_LEN_OFFSET,
+            PUBLIC_KEY_SIZE - 1,
+            secret,
+            &public[..PUBLIC_KEY_SIZE - 1],
+            public_condition,
+        ),
+        (
+            "public-len-long",
+            PUBLIC_LEN_OFFSET,
+            PUBLIC_KEY_SIZE + 1,
+            secret,
+            public_long.as_slice(),
+            public_condition,
+        ),
+        (
+            "secret-len-short",
+            WRAPPED_SECRET_LEN_OFFSET,
+            WRAPPED_SECRET_LEN - 1,
+            &secret[..PRIVATE_KEY_SIZE - 1],
+            public,
+            secret_condition,
+        ),
+        (
+            "secret-len-long",
+            WRAPPED_SECRET_LEN_OFFSET,
+            WRAPPED_SECRET_LEN + 1,
+            secret_long.as_slice(),
+            public,
+            secret_condition,
+        ),
+    ] {
+        let case_id = format!("private-key-x25519-mlkem768-{suffix}");
+        let bytes = with_private_key_region(&canonical, len_offset, &vec![FILLER; region_len]);
+        assert_private_key_lengths_fit(&case_id, &bytes);
+        private_key_case(corpus, &case_id, &bytes, condition, "malformed_private_key");
+
+        let case_id = format!("private-key-open-x25519-mlkem768-{suffix}");
+        let key =
+            seal_private_key_for_case(&case_id, TYPE_NAME, secret_material, public_material, b"");
+        private_key_open_case(
+            corpus,
+            &case_id,
+            &key,
+            "private-key-pq-a",
+            Err((condition, "malformed_private_key")),
+        );
+    }
+}
+
+/// `FORMAT.md` §4.3 requires the all-zero-shared-secret vector of this type
+/// too. The pinned small-order value passes the §3.7 step-8 preflight as
+/// `x25519_ephemeral`, and the decapsulation then rejects it.
+#[test]
+fn small_order_vector_reaches_the_x25519_mlkem768_decapsulation() {
+    let mut body = [0u8; x25519_mlkem768::BODY_LENGTH];
+    body[X25519_MLKEM768_EPHEMERAL_OFFSET..][..x25519::PUBLIC_KEY_SIZE]
+        .copy_from_slice(&SMALL_ORDER_EPHEMERAL);
+
+    x25519_mlkem768::validate_body_preflight(&body)
+        .expect("the pinned vector must pass the canonical/nonzero preflight");
+
+    // Any seed gives an X25519 key whose agreement with the vector is zero.
+    let seed = zeroize::Zeroizing::new([0x77u8; x25519_mlkem768::PRIVATE_KEY_SIZE]);
+    let private_key = x25519_mlkem768::ExpandedPrivateKey::from_seed(seed);
+    match x25519_mlkem768::unwrap(&body, &private_key) {
+        Err(CryptoError::InvalidFormat(crate::error::FormatDefect::MalformedRecipientEntry)) => {}
+        other => panic!("expected the all-zero shared-secret rejection, got {other:?}"),
+    }
+}
+
 // ─── Header TLV extension region ───────────────────────────────────────────
 
 fn write_tlv_cases(corpus: &mut Corpus, sources: &Path) {
@@ -4823,20 +5572,20 @@ fn unsupported_key_type_case(
     corpus.push_case(row);
 }
 
-/// Commits a `public.key` case. Acceptance records the decoded 32-byte X25519
-/// key material, so a replay proves what was decoded rather than only that
-/// decoding succeeded.
+/// Commits a `public.key` case. Acceptance records the decoded key material,
+/// so a replay proves what was decoded rather than only that decoding
+/// succeeded.
 fn public_key_case(
     corpus: &mut Corpus,
     case_id: &str,
     bytes: &[u8],
-    outcome: Result<[u8; 32], (&str, &str)>,
+    outcome: Result<&[u8], (&str, &str)>,
 ) {
     let row = public_key_row(corpus, case_id, bytes);
     let row = match outcome {
         Ok(material) => {
             let expected_ref =
-                corpus.write_ref(&format!("expected/public-key/{case_id}.bin"), &material);
+                corpus.write_ref(&format!("expected/public-key/{case_id}.bin"), material);
             row.accept(&expected_ref)
         }
         Err((condition, class)) => row.reject(condition, class),
@@ -4858,14 +5607,14 @@ fn write_public_key_cases(corpus: &mut Corpus, keys: &CorpusKeys, encrypted_file
     let text = String::from_utf8(canonical.clone()).expect("public.key is UTF-8");
     let recipient = text.trim_end_matches('\n').to_string();
 
-    public_key_case(corpus, "public-key-canonical", &canonical, Ok(material));
+    public_key_case(corpus, "public-key-canonical", &canonical, Ok(&material));
     // §7.1 allows exactly one optional trailing LF, so the same string without
     // it decodes to the same material.
     public_key_case(
         corpus,
         "public-key-without-trailing-lf",
         recipient.as_bytes(),
-        Ok(material),
+        Ok(&material),
     );
 
     // The typed payload behind the canonical string. The cases below that
@@ -5696,7 +6445,7 @@ fn write_public_key_material_cases(corpus: &mut Corpus) {
         corpus,
         "public-key-material-field-prime-minus-one",
         format!("{canonical}\n").as_bytes(),
-        Ok(below_prime),
+        Ok(&below_prime),
     );
 
     let rejected: [(&str, [u8; x25519::PUBLIC_KEY_SIZE], &str); 5] = [
@@ -5819,7 +6568,7 @@ fn write_private_key_ext_and_pair_cases(
             &opened.public,
         ),
         "private-key-a",
-        Ok(opened.public),
+        Ok(&opened.public),
     );
     let critical = seal(
         "private-key-ext-unknown-critical",
@@ -6460,7 +7209,7 @@ fn write_private_key_cases(corpus: &mut Corpus, keys: &CorpusKeys) {
         "private-key-open-canonical",
         &canonical,
         "private-key-a",
-        Ok(material),
+        Ok(&material),
     );
     private_key_open_case(
         corpus,
@@ -8189,14 +8938,14 @@ fn write_small_artifact_cap_cases(corpus: &mut Corpus, keys: &CorpusKeys, base: 
             corpus,
             "public-key-at-small-artifact-caps",
             &keys.public_a,
-            Ok(material),
+            Ok(&material),
         );
         private_key_open_case(
             corpus,
             "private-key-open-at-small-artifact-caps",
             &private_key,
             "private-key-a",
-            Ok(material),
+            Ok(&material),
         );
 
         for (case_id, params, condition) in [
@@ -8872,36 +9621,44 @@ fn unwrap_any_slot(
     entries: &[RecipientEntry],
     credential_id: &str,
 ) -> Option<FileKey> {
+    use crate::recipient::native::{OpenedKeyFile, open_key_file};
+
     let (passphrase, private_key) = match read_credential(root, credential_id) {
         CorpusCredential::None => return None,
         CorpusCredential::Passphrase(passphrase) => (Some(passphrase), None),
         // A row pairing a key with a passphrase that does not unlock it opens
         // no slot, which is the same answer as a key that unwraps nothing.
-        CorpusCredential::PrivateKey { key, unlock } => match x25519::open_x25519_key_file(
-            &key,
-            &unlock,
-            None,
-            crate::KeyReadLimits::default(),
-            &|_| {},
-        ) {
-            Ok(opened) => (None, Some(opened.secret)),
-            Err(_) => return None,
-        },
+        CorpusCredential::PrivateKey { key, unlock } => {
+            match open_key_file(
+                &key,
+                &unlock,
+                None,
+                crate::KeyReadLimits::default(),
+                &|_| {},
+            ) {
+                Ok(opened) => (None, Some(opened)),
+                Err(_) => return None,
+            }
+        }
     };
 
-    entries.iter().find_map(
-        |entry| match (entry.type_name.as_str(), &passphrase, &private_key) {
+    entries.iter().find_map(|entry| {
+        let body = entry.body.as_slice();
+        match (entry.type_name.as_str(), &passphrase, &private_key) {
             (argon2id::TYPE_NAME, Some(passphrase), _) => {
-                let body = entry.body.as_slice().try_into().ok()?;
-                argon2id::unwrap(body, passphrase, None, &|_| {}).ok()
+                argon2id::unwrap(body.try_into().ok()?, passphrase, None, &|_| {}).ok()
             }
-            (x25519::TYPE_NAME, _, Some(secret)) => {
-                let body = entry.body.as_slice().try_into().ok()?;
-                x25519::unwrap(body, secret).ok()
+            (x25519::TYPE_NAME, _, Some(OpenedKeyFile::X25519(opened))) => {
+                x25519::unwrap(body.try_into().ok()?, &opened.secret).ok()
+            }
+            (x25519_mlkem768::TYPE_NAME, _, Some(OpenedKeyFile::X25519MlKem768(opened))) => {
+                let private_key =
+                    x25519_mlkem768::ExpandedPrivateKey::from_seed(opened.secret.clone());
+                x25519_mlkem768::unwrap(body.try_into().ok()?, &private_key).ok()
             }
             _ => None,
-        },
-    )
+        }
+    })
 }
 
 /// Decodes exactly `N` bytes of lowercase hexadecimal.

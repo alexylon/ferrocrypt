@@ -15,6 +15,7 @@ All notable changes to FerroCrypt are documented in this file.
 ### Changed
 - **The desktop app's Create key pair now makes post-quantum key pairs instead of X25519 ones.** FerroCrypt 0.4.1 and earlier cannot use them. `ferrocrypt keygen` still makes X25519 key pairs, and the app still encrypts to and decrypts with them.
 - **In the desktop app, grey text and icons, the hints in empty fields, and the label of the main button are easier to read.** They now stand out more clearly against the dark background.
+- **The desktop app has a new icon that is easier to see.** It shows a larger steel shield with a glowing keyhole, on a lighter blue background. On macOS 26 it is drawn as glass and follows the system's icon style, with a darker background when icons are set to dark. On Windows, the app, its window and its installer now show this icon; before, they had none.
 - **In the desktop app, the button of Create key pair now says Create key pair instead of Generate key pair.** The line under the tabs also says what the form will do: encrypt or decrypt with a password, or create a post-quantum key pair.
 - **The default recipient-string cap in `KeyReadLimits` is now 4,096 characters instead of 1,024.** A post-quantum public key is 2,017 characters, so it loads without raising the cap.
 - **Error messages now show a recipient type name of up to 15 characters in full, instead of 13.** `x25519-mlkem768` is no longer cut short.

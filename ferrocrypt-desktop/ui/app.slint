@@ -466,6 +466,9 @@ component TitleBar inherits Rectangle {
 // ---------------------------------------------------------------------------
 export component AppWindow inherits Window {
     title: app-version != "" ? "FerroCrypt v" + app-version : "FerroCrypt";
+    // The title bar's and the taskbar's icon on Windows, and on X11. macOS and
+    // Wayland take the app's icon from its bundle or its desktop entry.
+    icon: @image-url("../assets/app-icon/ferrocrypt-light-256.png");
     default-font-family: Theme.font-family;
     // Where the system draws no frame (GNOME on Wayland, for one), the app
     // draws its own: a title bar and rounded corners. The window is then

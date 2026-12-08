@@ -4,3 +4,7 @@
 # CRLF on checkout, breaking the round-trip comparison.
 ferrocrypt-lib/tests/fixtures/** -text
 ferrocrypt-lib/testvectors/** -text
+
+# The app icon's files, byte for byte: a desktop test compares a line break in
+# Info.plist.ext, and the Icon Composer layers are what Assets.car was built from.
+ferrocrypt-desktop/assets/app-icon/** -text

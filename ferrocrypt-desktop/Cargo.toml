@@ -50,6 +50,8 @@ i-slint-backend-testing = "=1.18.1"
 [build-dependencies]
 # Keep in step with `slint`.
 slint-build = "=1.18.1"
+# Puts the app icon into the Windows executable (`build.rs`).
+embed-resource = "3"
 
 # Without optimization, the 1 GiB Argon2id of every passphrase operation takes
 # about a minute in a debug build (`cargo run`); with it, about ten seconds.
@@ -68,11 +70,14 @@ eula = false
 [package.metadata.bundle]
 name = "FerroCrypt"
 identifier = "app.ferrocrypt"
-icon = ["assets/app_icon.png"]
+# The Linux package's icon. On macOS the release workflow replaces the icon
+# cargo-bundle makes from it with assets/app-icon's Assets.car and .icns.
+icon = ["assets/app-icon/ferrocrypt-light-512.png"]
 # The binary embeds the Inter font, whose license must ship with each copy.
-resources = ["assets", "fonts/OFL.txt"]
+resources = ["fonts/OFL.txt"]
 category = "Developer Tool"
 short_description = "FerroCrypt desktop app"
 
 # macOS-specific
 osx_minimum_system_version = "12.0"
+osx_info_plist_exts = ["assets/app-icon/Info.plist.ext"]

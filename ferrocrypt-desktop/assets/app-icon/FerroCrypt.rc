@@ -1,0 +1,3 @@
+// The Windows executable's icon, which Explorer and shortcuts to the app show.
+// build.rs compiles this file with the folder it is in as an include folder.
+1 ICON "FerroCrypt.ico"

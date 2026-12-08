@@ -15,6 +15,8 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+#[cfg(test)]
+mod app_icon;
 #[cfg(feature = "mcp")]
 mod automation;
 #[cfg(all(unix, not(target_vendor = "apple")))]

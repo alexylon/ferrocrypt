@@ -33,7 +33,7 @@ license: GPL-3.0-only
 website: https://ferrocrypt.app
 source-code: https://github.com/alexylon/ferrocrypt
 issues: https://github.com/alexylon/ferrocrypt/issues
-icon: ferrocrypt-desktop/assets/app_icon.png
+icon: ferrocrypt-desktop/assets/app-icon/ferrocrypt-light-512.png
 
 base: core24
 grade: stable

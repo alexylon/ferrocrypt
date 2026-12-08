@@ -474,6 +474,9 @@ cargo build --release
 
 The binary is `ferrocrypt-desktop/target/release/ferrocrypt-desktop`, with
 `.exe` on Windows. It does not need other files from the repository at runtime.
+On Windows the build puts the app's icon into the `.exe`, which needs a
+resource compiler: `rc.exe` from the Windows SDK, which the MSVC toolchain
+already requires, or MinGW's `windres` for the GNU toolchain.
 
 <details>
 <summary>Build a desktop package</summary>
@@ -485,6 +488,7 @@ also builds the binary.
 # macOS: target/release/bundle/osx/FerroCrypt.app
 cargo install cargo-bundle --version 0.11.0 --locked
 cargo bundle --release --format osx
+cp assets/app-icon/Assets.car assets/app-icon/FerroCrypt.icns target/release/bundle/osx/FerroCrypt.app/Contents/Resources/
 codesign --force --deep --sign - target/release/bundle/osx/FerroCrypt.app
 
 # Debian/Ubuntu: target/release/bundle/deb/*.deb; cargo-bundle needs OpenSSL

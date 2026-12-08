@@ -1,0 +1,5 @@
+  <!-- The icon in Contents/Resources/Assets.car, in the look that matches the system's icon
+       style; FerroCrypt.icns, cargo-bundle's CFBundleIconFile, where the catalog is not read.
+       The release workflow copies both files into the app. -->
+  <key>CFBundleIconName</key>
+  <string>FerroCrypt</string>

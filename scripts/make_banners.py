@@ -27,7 +27,7 @@ PAGE = ASSETS / "banner.html"
 SNAP_BANNER = ASSETS / "snap_banner.png"
 README_BANNER = ASSETS / "readme_banner.png"
 DESKTOP = ROOT / "ferrocrypt-desktop"
-ICON = DESKTOP / "assets" / "app_icon.png"
+ICON = DESKTOP / "assets" / "app-icon" / "ferrocrypt-light-512.png"
 INTER = [DESKTOP / "fonts" / f"Inter-{style}.ttf" for style in ("Regular", "SemiBold", "Bold")]
 CHROME = os.environ.get("CHROME", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 

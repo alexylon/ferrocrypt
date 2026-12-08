@@ -6,7 +6,6 @@ All notable changes to FerroCrypt are documented in this file.
 
 ### Added
 - **Key pairs can now be post-quantum: `x25519-mlkem768`, the X-Wing combination of ML-KEM-768 and X25519.** A file encrypted to such a key stays secret unless both algorithms are broken, so files recorded today stay safe from a future quantum computer. Create one with `ferrocrypt keygen -t x25519-mlkem768`, or in the library with `KeyPairGenerator::key_type(KeyType::X25519MlKem768)`; X25519 stays the default. Its public key is a recipient string of 2,017 characters. `FORMAT.md` §2.5 and §4.3 specify it, and FerroCrypt 0.4.1 and earlier cannot read these keys or the files encrypted to them. One file cannot have both kinds of recipient: `Encryptor::with_public_keys` refuses an X25519 key beside a post-quantum one with `CryptoError::IncompatibleRecipients`, because the X25519 recipient would undo the post-quantum protection.
-- **The desktop app can create post-quantum key pairs: choose Post-quantum as the Key type in Create key pair.** Encrypting to a post-quantum public key and decrypting with its private key work as with an X25519 key.
 - **The desktop app shows whether a key or an encrypted file is post-quantum.** The line under the tabs names the key type of the public key a file is encrypted to, or of the encrypted file selected for decryption with a private key, and so does the label of the public key's fingerprint. A private key of the other type is refused when it is chosen.
 - **`PrivateKeyDecryptor::key_type` reports whether a file is encrypted to X25519 or post-quantum keys,** read from the header by `Decryptor::open` without decrypting anything. Only a private key of that type can decrypt the file.
 - **`probe_private_key_type` returns the key type a `private.key` names** without its passphrase, so a caller can tell before the unlock whether the key fits a file.
@@ -14,7 +13,8 @@ All notable changes to FerroCrypt are documented in this file.
 - **The conformance corpus at `ferrocrypt-lib/testvectors/wire/` is now revision 2, which adds `x25519-mlkem768` cases; revision 1 is unchanged.**
 
 ### Changed
-- **In the desktop app, the button of Create key pair now says Create key pair instead of Generate key pair.** The line under the tabs also says what the form will do: encrypt or decrypt with a password, or create a standard or post-quantum key pair.
+- **The desktop app's Create key pair now makes post-quantum key pairs instead of X25519 ones.** FerroCrypt 0.4.1 and earlier cannot use them. `ferrocrypt keygen` still makes X25519 key pairs, and the app still encrypts to and decrypts with them.
+- **In the desktop app, the button of Create key pair now says Create key pair instead of Generate key pair.** The line under the tabs also says what the form will do: encrypt or decrypt with a password, or create a post-quantum key pair.
 - **The default recipient-string cap in `KeyReadLimits` is now 4,096 characters instead of 1,024.** A post-quantum public key is 2,017 characters, so it loads without raising the cap.
 - **Error messages now show a recipient type name of up to 15 characters in full, instead of 13.** `x25519-mlkem768` is no longer cut short.
 

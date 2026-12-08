@@ -133,6 +133,10 @@ const FINISHING: &str = "Finishing\u{2026}";
 /// Status once Create key pair has made a key pair.
 const KEY_PAIR_CREATED: &str = "Key pair created \u{2014} public key selected";
 
+/// The kind of key pair Create key pair makes, which its hint in
+/// `ui/app.slint` names. Keys of the other kind still encrypt and decrypt.
+const NEW_KEY_TYPE: KeyType = KeyType::X25519MlKem768;
+
 // Slint app modes — must match the `mode` property values in app.slint
 const MODE_PASSPHRASE_ENCRYPT: i32 = 0;
 const MODE_PASSPHRASE_DECRYPT: i32 = 1;
@@ -169,6 +173,7 @@ struct Operation<'a> {
     /// pass fast parameters here; production passes `None`.
     kdf_params: Option<KdfParams>,
     /// Kind of key pair the key-generation mode makes; other modes ignore it.
+    /// Tests pass either kind; production passes [`NEW_KEY_TYPE`].
     key_type: KeyType,
 }
 
@@ -534,7 +539,6 @@ fn main() {
             let pwd = Passphrase::new(app.get_password().to_string());
             let keypath = app.get_key_path().to_string();
             let keygen_outdir = app.get_keygen_output_dir().to_string();
-            let key_type = chosen_key_type(&app);
             // Snapshot the key resolved when the user selected it, so the
             // operation encrypts to the key whose fingerprint is on screen.
             let public_key = take_selected_public_key(&selected_public_key);
@@ -601,7 +605,7 @@ fn main() {
                             key_path: Path::new(&keypath),
                             public_key,
                             kdf_params: None,
-                            key_type,
+                            key_type: NEW_KEY_TYPE,
                         },
                         pwd,
                         &on_event,
@@ -906,11 +910,9 @@ fn compute_conflict_warning(
 }
 
 /// Resets the whole form, keys included, as the Reset button does. The
-/// retained recipient key goes with its fingerprint, and the key type goes
-/// back to X25519.
+/// retained recipient key goes with its fingerprint.
 fn clear_fields(app: &AppWindow, selected_public_key: &SelectedPublicKey) {
     clear_all_but_key(app);
-    app.set_post_quantum(false);
     choose_public_key(app, "", selected_public_key);
     app.set_chosen_private_key_path(Default::default());
     app.set_mode(snap_back_mode(app.get_mode()));
@@ -927,7 +929,6 @@ fn show_created_key_pair(app: &AppWindow, dir: &str, selected_public_key: &Selec
     app.set_password_strength(password_scorer::PW_EMPTY);
     app.set_keygen_output_dir(Default::default());
     app.set_keygen_output_dir_display(Default::default());
-    app.set_post_quantum(false);
     app.set_conflict_warning(Default::default());
     app.set_status_err(Default::default());
     app.set_mode(MODE_RECIPIENT_ENCRYPT);
@@ -1048,15 +1049,6 @@ fn clear_all_but_key(app: &AppWindow) {
     app.set_status_err(empty);
     app.set_hide_password(true);
     app.set_password_strength(password_scorer::PW_EMPTY);
-}
-
-/// The kind of key pair Create key pair makes, as the form chooses it.
-fn chosen_key_type(app: &AppWindow) -> KeyType {
-    if app.get_post_quantum() {
-        KeyType::X25519MlKem768
-    } else {
-        KeyType::X25519
-    }
 }
 
 fn public_key_path(dir: &str) -> PathBuf {
@@ -2537,10 +2529,10 @@ mod tests {
         );
     }
 
-    /// Every button, tab, tab list, radio button, radio group, and text input
-    /// tells assistive technology what it is called, and a tab's default
-    /// action does what a click does: it switches the form, unless it is
-    /// already the active one. The status is read out as it changes.
+    /// Every button, tab, tab list, and text input tells assistive technology
+    /// what it is called, and a tab's default action does what a click does:
+    /// it switches the form, unless it is already the active one. The status
+    /// is read out as it changes.
     #[test]
     #[cfg_attr(
         not(debug_assertions),
@@ -2585,11 +2577,6 @@ mod tests {
                 &[
                     (AccessibleRole::Button, "Choose key pair folder"),
                     (AccessibleRole::Tab, "Create key pair"),
-                    (AccessibleRole::RadioGroup, "Key type"),
-                    (
-                        AccessibleRole::RadioButton,
-                        "Post-quantum (X25519 and ML-KEM-768)",
-                    ),
                 ],
             ),
         ];
@@ -2602,8 +2589,6 @@ mod tests {
                 AccessibleRole::Button,
                 AccessibleRole::Tab,
                 AccessibleRole::TabList,
-                AccessibleRole::RadioButton,
-                AccessibleRole::RadioGroup,
                 AccessibleRole::TextInput,
             ] {
                 controls.extend(
@@ -3469,52 +3454,13 @@ mod tests {
         assert_eq!(check_private_key_type("", KeyType::X25519), Ok(()));
     }
 
-    /// The key type choice of Create key pair sets the kind of key pair the
-    /// operation makes and tells assistive technology which one is chosen.
-    /// Reset brings back X25519.
+    /// Reset is enabled only while the form holds something to reset.
     #[test]
     #[cfg_attr(
         not(debug_assertions),
         ignore = "needs Slint debug info, which is compiled in only when debug assertions are on"
     )]
-    fn the_key_type_choice_sets_the_key_type() {
-        const X25519: &str = "AppWindow::x25519-choice";
-        const POST_QUANTUM: &str = "AppWindow::post-quantum-choice";
-
-        let app = headless_app();
-        app.show().unwrap();
-        app.set_mode(MODE_KEYGEN);
-        assert_eq!(mode_hint(&app), "Create a standard key pair");
-        let checked = |id: &str| {
-            ElementHandle::find_by_element_id(&app, id)
-                .next()
-                .unwrap_or_else(|| panic!("no element {id}"))
-                .accessible_checked()
-        };
-        assert_eq!(chosen_key_type(&app), KeyType::X25519);
-        assert_eq!(checked(X25519), Some(true));
-        assert_eq!(checked(POST_QUANTUM), Some(false));
-
-        click(&app, POST_QUANTUM, PointerEventButton::Left);
-        assert_eq!(chosen_key_type(&app), KeyType::X25519MlKem768);
-        assert_eq!(checked(X25519), Some(false));
-        assert_eq!(checked(POST_QUANTUM), Some(true));
-        assert_eq!(mode_hint(&app), "Create a post-quantum key pair");
-
-        click(&app, X25519, PointerEventButton::Left);
-        assert_eq!(chosen_key_type(&app), KeyType::X25519);
-
-        click(&app, POST_QUANTUM, PointerEventButton::Left);
-        clear_fields(&app, &Arc::new(Mutex::new(None)));
-        assert_eq!(chosen_key_type(&app), KeyType::X25519);
-    }
-
-    /// A key type chosen in Create key pair is part of the form: Reset stays
-    /// enabled for it while another mode hides it, and a created key pair
-    /// leaves the next one standard, as it leaves the folder empty.
-    #[test]
-    fn the_key_type_choice_goes_with_the_form() {
-        let dir = fs_matrix_tempdir().expect("tempdir");
+    fn reset_is_enabled_only_for_a_changed_form() {
         let selected: SelectedPublicKey = Arc::new(Mutex::new(None));
         let app = headless_app();
         app.show().unwrap();
@@ -3525,34 +3471,42 @@ mod tests {
                 .accessible_enabled()
         };
 
-        app.set_mode(MODE_RECIPIENT_ENCRYPT);
         assert_eq!(reset_enabled(), Some(false), "the form starts clean");
-        app.set_mode(MODE_KEYGEN);
-        click(
-            &app,
-            "AppWindow::post-quantum-choice",
-            PointerEventButton::Left,
-        );
-        app.set_mode(MODE_RECIPIENT_ENCRYPT);
-        assert_eq!(reset_enabled(), Some(true), "the hidden choice is kept");
+        app.set_password("typed".into());
+        assert_eq!(reset_enabled(), Some(true), "a typed password");
         clear_fields(&app, &selected);
-        assert_eq!(reset_enabled(), Some(false), "Reset clears the choice");
+        assert_eq!(reset_enabled(), Some(false), "Reset clears the form");
+    }
 
+    /// A created key pair leaves Create key pair empty for the next one and
+    /// selects its public key for encrypting to it.
+    #[test]
+    fn a_created_key_pair_is_selected_for_encryption() {
+        let dir = fs_matrix_tempdir().expect("tempdir");
+        let selected: SelectedPublicKey = Arc::new(Mutex::new(None));
+        let app = headless_app();
+        app.show().unwrap();
+
+        let key_dir = path_to_string(&dir.path().join("keys"));
         app.set_mode(MODE_KEYGEN);
-        app.set_post_quantum(true);
-        let key_dir = dir.path().join("keys");
-        generate_test_key_pair_of_type(&key_dir, KeyType::X25519MlKem768);
-        show_created_key_pair(&app, &path_to_string(&key_dir), &selected);
-        assert_eq!(chosen_key_type(&app), KeyType::X25519);
+        app.set_keygen_output_dir(key_dir.clone().into());
+        generate_test_key_pair_of_type(Path::new(&key_dir), NEW_KEY_TYPE);
+        show_created_key_pair(&app, &key_dir, &selected);
+        assert_eq!(app.get_keygen_output_dir(), "");
         assert_eq!(app.get_mode(), MODE_RECIPIENT_ENCRYPT);
-        assert_eq!(app.get_public_key_type(), "post-quantum");
+        assert_eq!(app.get_public_key_type(), key_type_words(NEW_KEY_TYPE));
         assert_eq!(app.get_status_ok(), KEY_PAIR_CREATED);
     }
 
     /// The line under the tabs says what the Password tab does with the
-    /// selected source.
+    /// selected source, and what kind of key pair Create key pair makes.
     #[test]
-    fn the_password_hint_follows_the_source() {
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "needs Slint debug info, which is compiled in only when debug assertions are on"
+    )]
+    fn the_hint_says_what_the_form_does() {
+        let create_hint = format!("Create a {} key pair", key_type_words(NEW_KEY_TYPE));
         let app = headless_app();
         app.show().unwrap();
         for (mode, source, hint) in [
@@ -3571,6 +3525,7 @@ mod tests {
                 "note.txt.fcr",
                 "Decrypt a file with a password",
             ),
+            (MODE_KEYGEN, "", create_hint.as_str()),
         ] {
             app.set_mode(mode);
             app.set_input_path(source.into());

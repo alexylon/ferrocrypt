@@ -35,16 +35,19 @@ global Theme {
 
     // Text
     out property <color> text: #e2e8f0;
-    out property <color> text-secondary: #94a3b8;
-    out property <color> text-dim: #64748b;
+    out property <color> text-secondary: #adb9ca;
+    out property <color> text-dim: #808ea4;
     out property <color> text-disabled: #475569;
     out property <color> text-off: #334155;
+    // The action button's label, readable on `accent-btn` and on
+    // `accent-btn-hover`.
+    out property <color> text-on-accent: #ffffff;
 
     // Accents
     out property <color> accent: #06b6d4;
     out property <color> accent-muted: #164e63;
     out property <color> accent-btn: #0e7490;
-    out property <color> accent-btn-hover: #0891b2;
+    out property <color> accent-btn-hover: #155e75;
 
     // Status
     out property <color> success: #34d399;
@@ -567,6 +570,11 @@ export component AppWindow inherits Window {
         root.mode-changed();
     }
 
+    // The hint an empty field shows: dimmer while the field is turned off.
+    pure function hint-color(field-enabled: bool) -> color {
+        field-enabled ? Theme.text-dim : Theme.text-disabled
+    }
+
     // ── Own frame: background and title bar ─────────────────────────────
     if own-frame: Rectangle {
         background: Theme.bg;
@@ -744,7 +752,7 @@ export component AppWindow inherits Window {
                             width: parent.width - 2 * Theme.field-pad;
                             vertical-alignment: center;
                             text: input-path != "" ? input-path-display : "No file or folder selected";
-                            color: input-path != "" ? Theme.text : Theme.text-disabled;
+                            color: input-path != "" ? Theme.text : root.hint-color(!is-working);
                             font-size: Theme.font-body;
                             overflow: elide;
                         }
@@ -827,7 +835,7 @@ export component AppWindow inherits Window {
                             width: parent.width - 2 * Theme.field-pad;
                             vertical-alignment: center;
                             text: output-path != "" ? output-path-display : "No destination selected";
-                            color: output-path != "" ? Theme.text : Theme.text-disabled;
+                            color: output-path != "" ? Theme.text : root.hint-color(parent.field-enabled);
                             font-size: Theme.font-body;
                             overflow: elide;
                         }
@@ -961,7 +969,7 @@ export component AppWindow inherits Window {
                             width: parent.width - 2 * Theme.field-pad;
                             vertical-alignment: center;
                             text: key-path != "" ? key-path-display : (mode == Mode.recipient-encrypt ? "No public key selected" : "No private key selected");
-                            color: key-path != "" ? Theme.text : Theme.text-disabled;
+                            color: key-path != "" ? Theme.text : root.hint-color(!is-working);
                             font-size: Theme.font-body;
                             overflow: elide;
                         }
@@ -1106,7 +1114,7 @@ export component AppWindow inherits Window {
                             width: parent.width - 2 * Theme.field-pad;
                             vertical-alignment: center;
                             text: keygen-output-dir != "" ? keygen-output-dir-display : "No folder selected";
-                            color: keygen-output-dir != "" ? Theme.text : Theme.text-disabled;
+                            color: keygen-output-dir != "" ? Theme.text : root.hint-color(!is-working);
                             font-size: Theme.font-body;
                             overflow: elide;
                         }
@@ -1179,7 +1187,7 @@ export component AppWindow inherits Window {
                         x: Theme.field-pad;
                         y: (parent.height - self.preferred-height) / 2;
                         text: "Enter " + password-noun;
-                        color: Theme.text-disabled;
+                        color: root.hint-color(!is-working);
                         font-size: Theme.font-body;
                         accessible-role: none;
                     }
@@ -1354,7 +1362,7 @@ export component AppWindow inherits Window {
                         x: Theme.field-pad;
                         y: (parent.height - self.preferred-height) / 2;
                         text: "Re-enter " + password-noun;
-                        color: Theme.text-disabled;
+                        color: root.hint-color(parent.field-enabled);
                         font-size: Theme.font-body;
                         accessible-role: none;
                     }
@@ -1490,7 +1498,7 @@ export component AppWindow inherits Window {
 
                 Text {
                     text: button-text;
-                    color: disable-start ? Theme.text-disabled : Theme.text;
+                    color: disable-start ? Theme.text-disabled : Theme.text-on-accent;
                     font-size: Theme.font-action;
                     font-weight: Theme.weight-medium;
                     horizontal-alignment: center;

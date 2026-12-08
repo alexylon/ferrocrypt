@@ -403,6 +403,11 @@ fn limit_profile_for(case_type: &str) -> &'static str {
     }
 }
 
+/// `max_recipient_string_chars` under [`DEFAULT_LIMIT_PROFILE_ID`]. This
+/// build's default is higher, so that an `x25519-mlkem768` recipient string
+/// loads, and the frozen profile keeps its published value.
+const DEFAULT_PROFILE_RECIPIENT_STRING_CHARS: u32 = 1_024;
+
 /// The `limit-profiles.tsv` row for [`DEFAULT_LIMIT_PROFILE_ID`], in the
 /// table's column order. The values are read from the defaults of the four
 /// limit types, each destructured field by field, so a cap added to any of
@@ -423,9 +428,10 @@ fn default_limit_profile_row() -> Vec<String> {
         max_work,
     } = KdfLimit::default();
     let KeyReadLimits {
-        max_recipient_string_chars,
+        max_recipient_string_chars: _,
         max_private_key_wrapped_secret_len,
     } = KeyReadLimits::default();
+    let max_recipient_string_chars = DEFAULT_PROFILE_RECIPIENT_STRING_CHARS;
     let ArchiveLimits {
         max_entry_count,
         max_total_plaintext_bytes,
@@ -5380,10 +5386,10 @@ fn write_public_key_length_cases(corpus: &mut Corpus) {
     let over_default_cap = encode_recipient_string_with_version(
         PUBLIC_KEY_VERSION,
         UNSUPPORTED_KEY_TYPE,
-        &[FILLER; KeyReadLimits::RECIPIENT_STRING_CHARS_DEFAULT as usize],
+        &[FILLER; DEFAULT_PROFILE_RECIPIENT_STRING_CHARS as usize],
     )
     .expect("encode a string over the default cap");
-    assert!(over_default_cap.len() > KeyReadLimits::RECIPIENT_STRING_CHARS_DEFAULT as usize);
+    assert!(over_default_cap.len() > DEFAULT_PROFILE_RECIPIENT_STRING_CHARS as usize);
     public_key_case(
         corpus,
         "public-key-over-cap-with-leading-whitespace",
@@ -5434,7 +5440,7 @@ fn write_public_key_order_cases(corpus: &mut Corpus, private_key: &[u8]) {
     // Within the file ceiling, without a final LF, and one byte past the
     // recipient-string ceiling. The filler byte cannot start a UTF-8 sequence.
     let not_utf8_past_ceiling = vec![FILLER; RECIPIENT_STRING_LEN_MAX + 1];
-    let default_cap = KeyReadLimits::RECIPIENT_STRING_CHARS_DEFAULT as usize;
+    let default_cap = DEFAULT_PROFILE_RECIPIENT_STRING_CHARS as usize;
     let not_ascii_over_cap = format!("\u{e9}{}", "q".repeat(default_cap));
     let newer = encode_recipient_string_with_version(NEWER_VERSION, x25519::TYPE_NAME, &material)
         .expect("encode a newer public-key version");

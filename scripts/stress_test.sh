@@ -127,6 +127,26 @@ SECRET_KEY="$KEYS/private.key"
 PUB2="$KEYS2/public.key"
 SECRET_KEY2="$KEYS2/private.key"
 
+# Two post-quantum (x25519-mlkem768) key pairs.
+PQ_KEYS="$WORKDIR/keys_pq"
+PQ_KEYS2="$WORKDIR/keys_pq2"
+mkdir -p "$PQ_KEYS" "$PQ_KEYS2"
+run_test "keygen: generate post-quantum key pair" \
+    $FC keygen -o "$PQ_KEYS" -t x25519-mlkem768
+run_test "keygen: generate second post-quantum key pair" \
+    env FERROCRYPT_PASSPHRASE="$PASS2" $FC keygen -o "$PQ_KEYS2" -t x25519-mlkem768
+
+# private.key: 90 + "x25519-mlkem768"(15) + public(1216) + wrapped seed(48) = 1369.
+# public.key: 2,017-char recipient string + one LF = 2018.
+run_test "keygen: verify post-quantum key file sizes" \
+    test "$(stat -f%z "$PQ_KEYS/private.key" 2>/dev/null || stat -c%s "$PQ_KEYS/private.key" 2>/dev/null)" -eq 1369 -a \
+         "$(stat -f%z "$PQ_KEYS/public.key" 2>/dev/null || stat -c%s "$PQ_KEYS/public.key" 2>/dev/null)" -eq 2018
+
+PQ_PUB="$PQ_KEYS/public.key"
+PQ_SECRET_KEY="$PQ_KEYS/private.key"
+PQ_PUB2="$PQ_KEYS2/public.key"
+PQ_SECRET_KEY2="$PQ_KEYS2/private.key"
+
 echo ""
 
 # ──────────────────────────────────────────────
@@ -270,6 +290,9 @@ run_test "hyb: 64KB chunk boundary" hyb_roundtrip_file "$WORKDIR/one_chunk.bin" 
 run_test "hyb: 1MB random data" hyb_roundtrip_file "$WORKDIR/1mb.bin" "1mb" "$PUB" "$SECRET_KEY"
 run_test "hyb: 10MB random data" hyb_roundtrip_file "$WORKDIR/10mb.bin" "10mb" "$PUB" "$SECRET_KEY"
 run_test "hyb: unicode content" hyb_roundtrip_file "$WORKDIR/unicode.txt" "unicode" "$PUB" "$SECRET_KEY"
+run_test "pq: empty file roundtrip" hyb_roundtrip_file "$WORKDIR/empty.txt" "pq_empty" "$PQ_PUB" "$PQ_SECRET_KEY"
+run_test "pq: 64KB chunk boundary" hyb_roundtrip_file "$WORKDIR/one_chunk.bin" "pq_chunk" "$PQ_PUB" "$PQ_SECRET_KEY"
+run_test "pq: 10MB random data" hyb_roundtrip_file "$WORKDIR/10mb.bin" "pq_10mb" "$PQ_PUB" "$PQ_SECRET_KEY"
 
 # 100MB hybrid
 echo -n "[next] hyb: 100MB random data roundtrip ... "
@@ -509,6 +532,15 @@ mkdir -p "$cross2_enc" "$cross2_dec"
 $FC encrypt -i "$WORKDIR/small.txt" -o "$cross2_enc" -k "$PUB" 2>/dev/null
 run_test_expect_fail "cross: recipient-sealed file decrypted without -K rejects" \
     $FC decrypt -i "$cross2_enc"/small.fcr -o "$cross2_dec"
+# An X25519 private key cannot open a post-quantum file, nor the reverse.
+cross3_enc="$WORKDIR/cross3_enc"
+cross3_dec="$WORKDIR/cross3_dec"
+mkdir -p "$cross3_enc" "$cross3_dec"
+$FC encrypt -i "$WORKDIR/small.txt" -o "$cross3_enc" -k "$PQ_PUB" 2>/dev/null
+run_test_expect_fail "cross: post-quantum file decrypted with an X25519 key rejects" \
+    $FC decrypt -i "$cross3_enc"/small.fcr -o "$cross3_dec" -K "$SECRET_KEY"
+run_test_expect_fail "cross: X25519 file decrypted with a post-quantum key rejects" \
+    $FC decrypt -i "$cross2_enc"/small.fcr -o "$cross3_dec" -K "$PQ_SECRET_KEY"
 echo ""
 
 # ──────────────────────────────────────────────
@@ -932,6 +964,25 @@ mkdir -p "$multi_wrong_enc" "$WORKDIR/multi_wrong_dec"
 $FC encrypt -i "$WORKDIR/small.txt" -o "$multi_wrong_enc" -k "$PUB" 2>/dev/null
 run_test_expect_fail "multi: non-recipient key rejected" \
     env FERROCRYPT_PASSPHRASE="$PASS2" $FC decrypt -i "$multi_wrong_enc"/small.fcr -o "$WORKDIR/multi_wrong_dec" -K "$SECRET_KEY2"
+
+# Two post-quantum recipients; the second key decrypts.
+multi_pq() {
+    local e="$WORKDIR/multi_pq_enc" d="$WORKDIR/multi_pq_dec"
+    mkdir -p "$e" "$d"
+    $FC encrypt -i "$WORKDIR/small.txt" -o "$e" -k "$PQ_PUB" -k "$PQ_PUB2" && \
+    env FERROCRYPT_PASSPHRASE="$PASS2" $FC decrypt -i "$e"/*.fcr -o "$d" -K "$PQ_SECRET_KEY2" && \
+    assert_identical "$WORKDIR/small.txt" "$d/small.txt"
+}
+run_test "multi: two post-quantum recipients, second key decrypts" multi_pq
+
+# X25519 and post-quantum recipients cannot share a file; nothing is written.
+multi_mixed() {
+    local e="$WORKDIR/multi_mixed_enc"
+    mkdir -p "$e"
+    ! $FC encrypt -i "$WORKDIR/small.txt" -o "$e" -k "$PUB" -k "$PQ_PUB" && \
+    [ -z "$(ls -A "$e")" ]
+}
+run_test "multi: X25519 beside post-quantum recipient refused, no output" multi_mixed
 
 echo ""
 

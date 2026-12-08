@@ -1,12 +1,14 @@
 //! FerroCrypt recipient layer.
 //!
 //! Per `FORMAT.md` §3.5, a recipient entry is an independently framed
-//! method for recovering the per-file `file_key`. Two native
+//! method for recovering the per-file `file_key`. Three native
 //! recipient types are defined:
 //!
 //! - [`native::argon2id`] — passphrase-based, exclusive (must be the
 //!   only entry in a file per `FORMAT.md` §4.1 mixing rule).
 //! - [`native::x25519`] — X25519 public-key, public-key-mixable.
+//! - [`native::x25519_mlkem768`] — hybrid post-quantum public-key
+//!   (X-Wing), mixable only with entries of its own type.
 //!
 //! ## Module layout
 //!
@@ -21,7 +23,8 @@
 //!   projection, `enforce_recipient_mixing_policy`,
 //!   `classify_recipient_mode`, `count_supported_recipients`.
 //! - [`native`] — per-algorithm scheme implementations:
-//!   [`native::argon2id`] and [`native::x25519`].
+//!   [`native::argon2id`], [`native::x25519`], and
+//!   [`native::x25519_mlkem768`].
 //!
 //! ## Type-name namespace
 //!
@@ -40,4 +43,4 @@ pub(crate) mod policy;
 
 pub(crate) use entry::{RecipientEntry, parse_recipient_entries};
 pub(crate) use name::{TYPE_NAME_MAX_LEN, validate_type_name_grammar};
-pub(crate) use native::{argon2id, x25519};
+pub(crate) use native::{argon2id, x25519, x25519_mlkem768};

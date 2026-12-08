@@ -22,6 +22,7 @@
    - [2.2 Argon2id](#22-argon2id)
    - [2.3 HKDF domain separation](#23-hkdf-domain-separation)
    - [2.4 X25519](#24-x25519)
+   - [2.5 X-Wing](#25-x-wing)
 3. [Encrypted file format (`.fcr`)](#3-encrypted-file-format-fcr)
    - [3.1 Prefix](#31-prefix)
    - [3.2 Header](#32-header)
@@ -34,7 +35,8 @@
 4. [Native recipient types](#4-native-recipient-types)
    - [4.1 `argon2id`](#41-argon2id)
    - [4.2 `x25519`](#42-x25519)
-   - [4.3 Future recipient types](#43-future-recipient-types)
+   - [4.3 `x25519-mlkem768`](#43-x25519-mlkem768)
+   - [4.4 Future recipient types](#44-future-recipient-types)
 5. [Payload stream](#5-payload-stream)
 6. [TLV extension regions](#6-tlv-extension-regions)
 7. [Public-key recipients](#7-public-key-recipients)
@@ -85,7 +87,7 @@ This specification defines:
 
 - encrypted `.fcr` files;
 - typed recipient entries;
-- native `argon2id` and `x25519` recipients;
+- native `argon2id`, `x25519`, and `x25519-mlkem768` recipients;
 - future and plugin recipient rules;
 - recipient mixing policies;
 - recipient-specific conformance requirements;
@@ -141,6 +143,7 @@ Conventions:
 | Key derivation | HKDF-SHA3-256 |
 | Header authentication | HMAC-SHA3-256 |
 | Native public-key agreement | X25519 |
+| Native post-quantum key encapsulation | X-Wing (ML-KEM-768 and X25519) |
 | Public recipient text encoding | Bech32, HRP `fcr` |
 | Fingerprint | SHA3-256 |
 
@@ -158,6 +161,8 @@ Fresh randomness requirements:
 | Argon2id salt | 32 bytes | Fresh per passphrase recipient or private-key file |
 | X25519 private key material | 32 bytes | Fresh per generated key pair |
 | X25519 ephemeral secret | 32 bytes | Fresh per X25519 recipient entry |
+| X-Wing seed | 32 bytes | Fresh per generated key pair |
+| X-Wing encapsulation randomness | 64 bytes | Fresh per `x25519-mlkem768` recipient entry |
 
 Future KEM, post-quantum, hardware-token, and plugin recipient specifications
 MUST define their own randomness requirements, including KEM secrets, ephemeral
@@ -244,6 +249,7 @@ unless a future recipient specification says otherwise.
 |---|---|
 | Passphrase recipient wrap key | `ferrocrypt/v1/recipient/argon2id/wrap` |
 | X25519 recipient wrap key | `ferrocrypt/v1/recipient/x25519/wrap` |
+| X-Wing recipient wrap key | `ferrocrypt/v1/recipient/x25519-mlkem768/wrap` |
 | Private-key wrap key | `ferrocrypt/v1/private-key/wrap` |
 | Payload key | `ferrocrypt/v1/payload` |
 | Header HMAC key | `ferrocrypt/v1/header` |
@@ -288,6 +294,43 @@ bound into HKDF salts, checksums, and fingerprints; accepting aliases would give
 one X25519 point multiple FerroCrypt identities and transcripts.
 
 X25519 recipient creation and opening MUST reject an all-zero `shared` value.
+
+### 2.5 X-Wing
+
+FerroCrypt native X-Wing is the hybrid key-encapsulation mechanism of
+draft-connolly-cfrg-xwing-kem-06: ML-KEM-768 (FIPS 203) and X25519 (RFC 7748)
+combined through SHA3-256. Its shared secret stays secret while either
+component holds.
+
+```text
+seed             = 32 random bytes (the decapsulation key)
+xwing_public_key = mlkem_public_key(1,184) || x25519_public_key(32)
+xwing_ciphertext = mlkem_ciphertext(1,088) || x25519_ephemeral(32)
+randomness       = mlkem_randomness(32) || x25519_ephemeral_secret(32)
+shared           = 32 bytes
+```
+
+```text
+xwing_public_key           = X-Wing.GenerateKeyPairDerand(seed).public
+(xwing_ciphertext, shared) = X-Wing.EncapsulateDerand(xwing_public_key, randomness)
+shared                     = X-Wing.Decapsulate(seed, xwing_ciphertext)
+```
+
+The functions are those of draft-06, which expands `seed` into both component
+keys with SHAKE256. Implementations MUST reproduce the draft-06 test vectors
+byte for byte, because a later draft may change a derivation and so the keys
+and ciphertexts a seed or randomness gives.
+
+`x25519_public_key` and `x25519_ephemeral` are X25519 public values and follow
+§2.4: they MUST use the canonical encoding and MUST NOT be the all-zero byte
+string, and readers MUST reject an alias rather than normalize it.
+`mlkem_public_key` MUST pass the FIPS 203 encapsulation-key check: every
+coefficient it encodes is below the modulus 3,329. The X25519 shared secret
+inside X-Wing MUST NOT be all zero: writers MUST reject a recipient key that
+gives one, and readers MUST reject a ciphertext that gives one. X-Wing does not
+require these checks. FerroCrypt adds them so that an X-Wing key, like an
+X25519 key, has one encoding and one fingerprint, and so that no key or
+ciphertext reduces the X25519 half to a known value.
 
 ---
 
@@ -533,7 +576,8 @@ Readers MUST reject entries with reserved flag bits set.
 Unknown recipient entries with `critical = 0` MUST be skipped. Unknown recipient
 entries with `critical = 1` MUST cause rejection.
 
-Native `argon2id` and `x25519` entries MUST have `recipient_flags = 0`.
+Native `argon2id`, `x25519`, and `x25519-mlkem768` entries MUST have
+`recipient_flags = 0`.
 
 ### 3.5 Recipient model
 
@@ -635,8 +679,8 @@ entry before starting the mixing checks in step 9. Step 9 MUST NOT begin unless
 every step 8 check has succeeded; if a file has both a recipient-specific
 structural defect and an illegal recipient mix, the step 8 structural rejection
 takes precedence. The step 8 checks include the exact 116-byte `argon2id` body
-length, its `kdf_params` against the §2.2 bounds, and the exact 104-byte
-`x25519` body length. Step 8 itself runs in two ordered passes: first the
+length, its `kdf_params` against the §2.2 bounds, the exact 104-byte `x25519`
+body length, and the exact 1,192-byte `x25519-mlkem768` body length. Step 8 itself runs in two ordered passes: first the
 framing checks (`recipient_flags` and the exact body length), then the
 recipient-specific body-content checks. A reader MUST NOT apply a body-content
 check to any entry until the framing checks have been applied to every
@@ -705,6 +749,7 @@ reused or reassigned:
 |---:|---|
 | 0 | `argon2id` |
 | 1 | `x25519` |
+| 2 | `x25519-mlkem768` |
 
 A new native type takes the next unused index. The index never appears on the
 wire and orders nothing in a file; it exists so that §3.7 step 8 has a stated
@@ -862,7 +907,8 @@ Readers then attempt to open `wrapped_file_key`. The resulting candidate
 
 Mixing policy: `x25519` is public-key-mixable. It MAY appear with other
 public-key or KEM recipient types whose specifications also permit mixing. It
-MUST NOT appear with an exclusive recipient type such as `argon2id`.
+MUST NOT appear with an exclusive recipient type such as `argon2id`, or with
+`x25519-mlkem768` (§4.3).
 
 Privacy: the native `x25519` recipient body contains an ephemeral public key but
 no stable recipient identifier. A file with only anonymous `x25519` recipients
@@ -888,7 +934,105 @@ non-canonical-ephemeral-key, tamper covering each authenticated field
 independently, invalid-flag, invalid-length, illegal-mixing, and
 header-MAC-failure vectors.
 
-### 4.3 Future recipient types
+### 4.3 `x25519-mlkem768`
+
+Type name:
+
+```text
+x25519-mlkem768
+```
+
+Status and purpose: `x25519-mlkem768` is a native FerroCrypt hybrid
+post-quantum public-key recipient. It wraps the file key using an X-Wing
+encapsulation (§2.5) to the recipient's static X-Wing public key, so the file
+key stays secret unless an attacker breaks both X25519 and ML-KEM-768,
+including one who records the file now and has a quantum computer later.
+
+Body length: exactly 1,192 bytes.
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 1,120 | `xwing_ciphertext` |
+| 1,120 | 24 | `wrap_nonce` |
+| 1,144 | 48 | `wrapped_file_key` |
+
+Wrapping:
+
+```text
+randomness                 = 64 random bytes
+(xwing_ciphertext, shared) = X-Wing.EncapsulateDerand(recipient_public_key_bytes, randomness)
+```
+
+Before this operation, writers MUST validate `recipient_public_key_bytes`
+against §2.5 and MUST reject a key that breaks a rule rather than normalize it.
+If the X25519 shared secret inside the encapsulation is all zero, writers MUST
+fail: a recipient key that gives one gives one for every `randomness`.
+
+```text
+wrap_key = HKDF-SHA3-256(
+    salt = xwing_ciphertext || recipient_public_key_bytes,
+    ikm  = shared,
+    info = "ferrocrypt/v1/recipient/x25519-mlkem768/wrap",
+    L    = 32,
+)
+
+wrapped_file_key = XChaCha20-Poly1305-Seal(
+    key       = wrap_key,
+    nonce     = wrap_nonce,
+    plaintext = file_key,
+    AAD       = empty,
+)
+```
+
+Opening:
+
+```text
+recipient_public_key_bytes = X-Wing.GenerateKeyPairDerand(seed).public
+shared                     = X-Wing.Decapsulate(seed, xwing_ciphertext)
+```
+
+Readers MUST reject this recipient if the X25519 shared secret inside the
+decapsulation is all zero. Readers then derive the same `wrap_key` and attempt
+to open `wrapped_file_key`. The resulting candidate `file_key` is not accepted
+until the header MAC verifies. ML-KEM-768 decapsulation does not fail: a wrong
+key or a modified ciphertext gives an unrelated `shared`, which the AEAD then
+refuses.
+
+Mixing policy: `x25519-mlkem768` uses the custom compatibility class
+`postquantum`. It MAY appear with other `x25519-mlkem768` entries. It MUST NOT
+appear with `x25519` or with an exclusive recipient type such as `argon2id`,
+because any recipient can recover the file key: an `x25519` entry beside it
+would give the file key to an attacker who can break X25519. Writers MUST NOT
+emit such a mix.
+
+Privacy: the native `x25519-mlkem768` recipient body contains a fresh
+ciphertext but no stable recipient identifier. A file with only anonymous
+`x25519-mlkem768` recipients does not explicitly identify which recipient
+public keys can decrypt it.
+
+Readers MUST reject an `x25519-mlkem768` entry if:
+
+- `recipient_flags != 0`;
+- body length is not exactly 1,192 bytes;
+- `x25519_ephemeral` is the all-zero byte string;
+- `x25519_ephemeral` is not the canonical encoding from §2.4;
+- the X25519 shared secret is all zero;
+- the file violates the `x25519-mlkem768` mixing policy.
+
+The explicit all-zero and canonical-encoding checks on `x25519_ephemeral` are
+credential-independent step 8 checks and MUST run before any private-key
+unlock. They report `malformed_recipient_entry`, as the `x25519` checks do. The
+all-zero-shared-secret check remains mandatory during decapsulation for every
+other preflight-valid value. `mlkem_ciphertext` has no invalid value.
+
+The `x25519-mlkem768` recipient test suite MUST include the draft-06 X-Wing
+test vectors, valid single-recipient, valid multi-recipient, wrong-key, a key
+of the other public-key type, all-zero-shared-secret, all-zero and
+non-canonical `x25519_ephemeral`, tamper covering each authenticated field
+independently, both parts of `xwing_ciphertext` included, invalid-flag,
+invalid-length, illegal-mixing, and header-MAC-failure vectors.
+
+### 4.4 Future recipient types
 
 **Future types.** Future recipient types can be added without changing `.fcr`
 outer-container version `0x01` if they obey §3.3 and §3.4.
@@ -1225,6 +1369,30 @@ key; the same key with the most significant bit of byte 31 set; encodings of
 wrong-length material. Only the generated canonical key is a valid native
 X25519 public recipient.
 
+Native X-Wing public recipients:
+
+```text
+type_name        = "x25519-mlkem768"
+key_material_len = 1,216
+key_material     = recipient_public_key_bytes (xwing_public_key, §2.5)
+```
+
+Readers MUST reject an `x25519-mlkem768` public recipient whose key material is
+not exactly 1,216 bytes or breaks a §2.5 rule: an ML-KEM-768 coefficient not
+below the modulus, or an `x25519_public_key` that is not canonical or is all
+zero. Writers MUST apply the same checks before serializing, fingerprinting, or
+using the key for encryption, and implementations MUST enforce them at every
+ingress, as for X25519.
+
+Its recipient string is 2,017 characters long. A reader that supports this type
+and applies a local recipient-string cap SHOULD set its default to at least
+2,017, because a lower default refuses every such key.
+
+The native X-Wing public-recipient test suite MUST include a generated key; the
+same key with the most significant bit of its last byte set; the same key with
+an all-zero `x25519_public_key`; the same key with an ML-KEM-768 coefficient
+not below the modulus; and wrong-length material.
+
 ### 7.1 `public.key` file form
 
 A `public.key` file is UTF-8 text containing exactly:
@@ -1397,6 +1565,21 @@ for `public_material`. After decrypting `secret_material`, readers MUST compute
 `X25519(secret_material, basepoint)` and reject the private key unless the result
 exactly equals `public_material`. Readers MUST NOT normalize `public_material`
 before this comparison.
+
+For native X-Wing:
+
+```text
+type_name          = "x25519-mlkem768"
+public_len         = 1,216
+wrapped_secret_len = 48
+public_material    = recipient_public_key_bytes (xwing_public_key, §2.5)
+plaintext secret   = 32-byte X-Wing seed
+```
+
+After decrypting `secret_material`, readers MUST compute the X-Wing public key
+the seed yields (§2.5) and reject the private key unless it exactly equals
+`public_material`, because AEAD authentication cannot show that a writer
+stored the matching pair.
 
 Let `secret_material` be the recipient-type-specific private key material to be
 wrapped.
@@ -2482,6 +2665,7 @@ inputs:
 ```text
 ferrocrypt/v1/recipient/argon2id/wrap
 ferrocrypt/v1/recipient/x25519/wrap
+ferrocrypt/v1/recipient/x25519-mlkem768/wrap
 ferrocrypt/v1/private-key/wrap
 ferrocrypt/v1/public-key/checksum
 ferrocrypt/v1/payload
@@ -3286,6 +3470,7 @@ the implementation or specification has regressed; the case is not rewritten.
 |---|---:|---:|---|---|
 | `argon2id` | 0 | 116 | Exclusive | passphrase recipient |
 | `x25519` | 1 | 104 | Public-key-mixable | X25519 public-key recipient |
+| `x25519-mlkem768` | 2 | 1,192 | Custom (`postquantum`) | X-Wing hybrid post-quantum public-key recipient |
 
 Passphrases are exact UTF-8 byte strings of 1 to 4,096 bytes. Every serialized
 native X25519 public value is a canonical 32-byte little-endian field encoding
@@ -3296,6 +3481,7 @@ HKDF info strings:
 ```text
 ferrocrypt/v1/recipient/argon2id/wrap
 ferrocrypt/v1/recipient/x25519/wrap
+ferrocrypt/v1/recipient/x25519-mlkem768/wrap
 ferrocrypt/v1/private-key/wrap
 ferrocrypt/v1/payload
 ferrocrypt/v1/header

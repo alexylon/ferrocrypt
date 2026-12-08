@@ -19,7 +19,8 @@ testvectors/suite/
 ├── plaintext.txt      ← source file every valid fixture encrypts
 ├── manifest.tsv       ← one row per attempt: file, action, credential,
 │                        expected outcome
-├── keys/              ← two X25519 key pairs plus a tampered private key
+├── keys/              ← two X25519 and two x25519-mlkem768 key pairs plus a
+│                        tampered private key
 └── cases/             ← malformed/edge-case `.fcr` and key-file bytes
 ```
 
@@ -102,6 +103,13 @@ fixture-only — never reuse them for real data.
   preflight, and a canonical nonzero small-order ephemeral key that
   passes the preflight and produces the prohibited all-zero shared
   secret during X25519 (both file-fatal `MalformedRecipientEntry`).
+- `x25519-mlkem768` (`FORMAT.md` §4.3): single- and two-recipient files, a
+  wrong key of each type, a header-MAC failure, each body field tampered, an
+  all-zero, a non-canonical, and a small-order X25519 value at the end of the
+  ciphertext (all file-fatal `MalformedRecipientEntry`), short and flagged
+  entries, a mix with `x25519` (`IncompatibleRecipients`), public keys whose
+  X25519 or ML-KEM-768 part breaks its rule or that are one byte short, and a
+  `private.key` whose public key is not the one its seed yields.
 - Key files: valid `public.key` and `private.key` artifacts, plus uppercase
   public-key text, corrupted Bech32 and internal SHA3-256 checksums,
   non-canonical Bech32 padding, a newer public-key payload version, CRLF and

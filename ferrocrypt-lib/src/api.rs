@@ -11,11 +11,11 @@
 //! - `Encryptor::with_passphrase` — exactly one `argon2id` recipient
 //!   (`MixingPolicy::Exclusive`).
 //! - `Encryptor::with_public_key` / `with_public_keys` — one or more
-//!   `x25519` recipients (`MixingPolicy::PublicKeyMixable`). Empty
-//!   lists reject as [`CryptoError::EmptyRecipientList`]; lists that
-//!   mix incompatible scheme policies (impossible today, where every
-//!   [`PublicKey`] is X25519) reject as
-//!   [`CryptoError::IncompatibleRecipients`].
+//!   public-key recipients of one [`KeyType`]: `x25519`
+//!   (`MixingPolicy::PublicKeyMixable`) or `x25519-mlkem768` (the
+//!   post-quantum class). Empty lists reject as
+//!   [`CryptoError::EmptyRecipientList`]; lists that mix the two key types
+//!   reject as [`CryptoError::IncompatibleRecipients`].
 //!
 //! ## Decryptor type-safety
 //!
@@ -37,12 +37,15 @@ use crate::crypto::kdf::{KdfLimit, KdfParams};
 use crate::error::{sanitize_path_for_display, sanitize_readable_path_for_display};
 use crate::format;
 use crate::fs::paths;
+use crate::key::KeyType;
 use crate::key::limits::KeyReadLimits;
 use crate::key::private::PrivateKey;
-use crate::key::public::PublicKey;
+use crate::key::public::{PublicKey, PublicKeyMaterial};
 use crate::protocol;
 use crate::recipient;
-use crate::recipient::policy::NativeRecipientType;
+use crate::recipient::native::OpenedKeyFile;
+use crate::recipient::policy::{NativeRecipientType, enforce_native_mixing_policy};
+use crate::recipient::{x25519, x25519_mlkem768};
 use crate::{
     AuthenticatedRecipientMode, CryptoError, DecryptOutcome, ENCRYPTED_EXTENSION, EncryptOutcome,
     KeyGenOutcome, ProgressEvent, UnauthenticatedRecipientMode,
@@ -200,8 +203,8 @@ impl Encryptor {
     /// [`Encryptor::header_read_limits`] with a raised
     /// recipient-count limit; the receiving decryptor must be opened
     /// via [`Decryptor::open_with_limits`] with matching limits. Past
-    /// roughly 750 X25519 recipients the aggregate header-MAC budget
-    /// binds before the count does: the same [`HeaderReadLimits`] must
+    /// roughly 750 `x25519` or 230 `x25519-mlkem768` recipients the
+    /// aggregate header-MAC budget binds before the count does: the same [`HeaderReadLimits`] must
     /// then also raise
     /// [`HeaderReadLimits::max_header_mac_work_bytes`], on both sides,
     /// or [`Encryptor::write`] refuses with
@@ -220,8 +223,11 @@ impl Encryptor {
     /// established. The default recipient-count cap is a separate,
     /// caller-configurable check that runs at [`Encryptor::write`].
     ///
-    /// All public keys in the current implementation are X25519 recipients;
-    /// future key kinds may add additional mixing-policy checks.
+    /// Returns [`CryptoError::IncompatibleRecipients`] if the keys are not
+    /// all of one [`KeyType`], naming `x25519-mlkem768` with
+    /// [`MixingPolicy::Custom`](crate::MixingPolicy::Custom) as a reader of
+    /// such a file would: an `x25519` recipient beside an `x25519-mlkem768`
+    /// one would let an attacker who can break X25519 read the file.
     pub fn with_public_keys(
         public_keys: impl IntoIterator<Item = PublicKey>,
     ) -> Result<Self, CryptoError> {
@@ -229,9 +235,14 @@ impl Encryptor {
         if public_keys.is_empty() {
             return Err(CryptoError::EmptyRecipientList);
         }
-        // Today PublicKey is always X25519 (PublicKeyMixable). When future
-        // PublicKey variants carry different mixing policies, the check
-        // expands here; protocol::encrypt re-checks as defense-in-depth.
+        // The reader's mixing rules, applied to the key types before any
+        // other work.
+        let recipient_types: Vec<NativeRecipientType> = public_keys
+            .iter()
+            .map(|key| key.key_type().recipient_type())
+            .collect();
+        enforce_native_mixing_policy(&recipient_types)?;
+
         Ok(Self {
             state: EncryptorState::Recipients(public_keys),
             save_as: None,
@@ -277,7 +288,8 @@ impl Encryptor {
     /// Overrides the Argon2id parameters used by the passphrase recipient
     /// (`Encryptor::with_passphrase`). Has no effect on public-key
     /// (`Encryptor::with_public_key` / `with_public_keys`) flows, which use
-    /// X25519 ECDH and never run Argon2id during encryption.
+    /// X25519 or X-Wing key agreement and never run Argon2id during
+    /// encryption.
     ///
     /// If unset, the writer uses [`KdfParams::default`] (1 GiB memory,
     /// time_cost 4, parallelism 4). A `params.mem_cost` below the 19 MiB
@@ -311,9 +323,9 @@ impl Encryptor {
     /// the receiving decryptor must be opened via
     /// [`Decryptor::open_with_limits`] if the resulting header exceeds the
     /// reader's defaults. Its limits must admit the actual header, not
-    /// necessarily match the writer's configuration. Past roughly 750 X25519
-    /// recipients the aggregate header-MAC budget binds before the count; see
-    /// [`Encryptor::with_public_keys`].
+    /// necessarily match the writer's configuration. Past roughly 750 `x25519`
+    /// or 230 `x25519-mlkem768` recipients the aggregate header-MAC budget
+    /// binds before the count; see [`Encryptor::with_public_keys`].
     ///
     /// All four axes are checked before encryption work begins:
     /// `recipient_count`, canonical native recipient `body_len`, the exact
@@ -426,7 +438,7 @@ impl Encryptor {
                 protocol::preflight_header_write_limits(
                     header_read_limits,
                     rs.len(),
-                    NativeRecipientType::X25519,
+                    recipient_key_type(rs)?.recipient_type(),
                     protocol::WRITE_EXT_BYTES,
                 )?;
             }
@@ -463,34 +475,69 @@ impl Encryptor {
                     &on_event,
                 )?
             }
-            EncryptorState::Recipients(public_keys) => {
-                // Collect the 32-byte material into a local Vec that owns the
-                // bytes; X25519Recipient borrows from it for the lifetime of
-                // this match arm.
-                let public_key_bytes_vec: Vec<[u8; 32]> = public_keys
-                    .iter()
-                    .map(|pk| pk.to_x25519_bytes())
-                    .collect::<Result<_, _>>()?;
-                let recipients: Vec<recipient::x25519::X25519Recipient> = public_key_bytes_vec
-                    .iter()
-                    .map(|bytes| recipient::x25519::X25519Recipient {
-                        recipient_public_key_bytes: bytes,
-                    })
-                    .collect();
-                protocol::encrypt(
-                    recipients,
+            EncryptorState::Recipients(public_keys) => match recipient_key_type(&public_keys)? {
+                // Each recipient borrows its key material from `public_keys`
+                // for the lifetime of this match arm.
+                KeyType::X25519 => protocol::encrypt(
+                    recipients_of(&public_keys, |material| match material {
+                        PublicKeyMaterial::X25519(bytes) => Some(x25519::X25519Recipient {
+                            recipient_public_key_bytes: bytes,
+                        }),
+                        _ => None,
+                    })?,
                     archive_limits,
                     header_read_limits,
                     input,
                     output_dir,
                     save_as,
                     &on_event,
-                )?
-            }
+                )?,
+                KeyType::X25519MlKem768 => protocol::encrypt(
+                    recipients_of(&public_keys, |material| match material {
+                        PublicKeyMaterial::X25519MlKem768(bytes) => {
+                            Some(x25519_mlkem768::X25519MlKem768Recipient {
+                                recipient_public_key_bytes: bytes,
+                            })
+                        }
+                        _ => None,
+                    })?,
+                    archive_limits,
+                    header_read_limits,
+                    input,
+                    output_dir,
+                    save_as,
+                    &on_event,
+                )?,
+            },
         };
 
         Ok(EncryptOutcome { output_path })
     }
+}
+
+/// The one key type of a recipient list [`Encryptor::with_public_keys`]
+/// accepted: its mixing check refuses a list of two types.
+fn recipient_key_type(public_keys: &[PublicKey]) -> Result<KeyType, CryptoError> {
+    public_keys
+        .first()
+        .map(PublicKey::key_type)
+        .ok_or(CryptoError::EmptyRecipientList)
+}
+
+/// Builds the recipient handle `scheme` makes from each key's material.
+/// `scheme` returns `None` for material of another key type, which the
+/// mixing check in [`Encryptor::with_public_keys`] has already refused.
+fn recipients_of<'a, R>(
+    public_keys: &'a [PublicKey],
+    scheme: impl Fn(&'a PublicKeyMaterial) -> Option<R>,
+) -> Result<Vec<R>, CryptoError> {
+    public_keys
+        .iter()
+        .map(|key| {
+            scheme(key.material())
+                .ok_or(crate::error::internal_invariant!("mixed public key types"))
+        })
+        .collect()
 }
 
 // ─── Decryptor ─────────────────────────────────────────────────────────────
@@ -854,8 +901,8 @@ impl PrivateKeyDecryptor {
     ///
     /// `private_key` must reference a FerroCrypt `private.key` file. The
     /// private key is unlocked with the passphrase bound by
-    /// [`PrivateKey::from_key_file`], then the decryptor tries the supported
-    /// `x25519` recipient slots. The first candidate file key that verifies the
+    /// [`PrivateKey::from_key_file`], then the decryptor tries the recipient
+    /// slots of the private key's [`KeyType`]. The first candidate file key that verifies the
     /// header MAC is selected, but all supported slots are still attempted to
     /// reduce disclosure of the matching slot's position through timing.
     /// On success, the decrypted file or directory
@@ -929,15 +976,14 @@ impl PrivateKeyDecryptor {
             });
         }
 
-        // No early progress event here. `open_x25519_private_key` first
-        // applies the generic binary-shape, resource-cap, type-name
-        // grammar, and passphrase-length gates. Only immediately before
-        // Argon2id does `key::private::open_private_key` emit
-        // `UnlockingPrivateKey`. Those pre-KDF failures and a concrete
-        // public/private key-file mix-up therefore emit no event. Verdicts
-        // that require authenticated bytes, including
-        // `UnsupportedKeyType`, occur after the event.
-        let private_key_bytes = recipient::native::x25519::open_x25519_private_key(
+        // No early progress event here. `open_key_file` first applies the
+        // generic binary-shape, resource-cap, type-name grammar, and
+        // passphrase-length gates. Only immediately before Argon2id does
+        // `key::private::open_private_key` emit `UnlockingPrivateKey`. Those
+        // pre-KDF failures and a concrete public/private key-file mix-up
+        // therefore emit no event. Verdicts that require authenticated
+        // bytes, including `UnsupportedKeyType`, occur after the event.
+        let opened = recipient::native::open_key_file(
             &key_file_path,
             &private_key_passphrase,
             self.kdf_limit.as_ref(),
@@ -948,15 +994,30 @@ impl PrivateKeyDecryptor {
         // rather than carrying it through the payload phase below.
         drop(private_key_passphrase);
 
-        let decryption_credential = recipient::x25519::X25519Credential { private_key_bytes };
-        let output_path = protocol::decrypt_session(
-            decryption_credential,
-            session,
-            output_dir.as_ref(),
-            archive_limits,
-            incomplete_output_policy,
-            &on_event,
-        )?;
+        // Each credential tries the slots of its own key type only.
+        let output_dir = output_dir.as_ref();
+        let output_path = match opened {
+            OpenedKeyFile::X25519(opened) => protocol::decrypt_session(
+                x25519::X25519Credential {
+                    private_key_bytes: opened.secret,
+                },
+                session,
+                output_dir,
+                archive_limits,
+                incomplete_output_policy,
+                &on_event,
+            )?,
+            OpenedKeyFile::X25519MlKem768(opened) => protocol::decrypt_session(
+                x25519_mlkem768::X25519MlKem768Credential {
+                    private_key: x25519_mlkem768::ExpandedPrivateKey::from_seed(opened.secret),
+                },
+                session,
+                output_dir,
+                archive_limits,
+                incomplete_output_policy,
+                &on_event,
+            )?,
+        };
         Ok(DecryptOutcome {
             output_path,
             recipient_mode: AuthenticatedRecipientMode::public_key(),
@@ -969,9 +1030,9 @@ impl PrivateKeyDecryptor {
 /// Operations on a [`PrivateKey`] that need the key-file unlock.
 ///
 /// The unlock lives here rather than beside the type: `PrivateKey` is defined
-/// in `key/private.rs`, which sits *below* `recipient/native/x25519.rs` in the
-/// STRUCTURE.md §11 dependency graph, so reaching the X25519 reader from there
-/// would make the two modules mutually dependent.
+/// in `key/private.rs`, which sits *below* `recipient/native` in the
+/// STRUCTURE.md §11 dependency graph, so reaching the key-type readers from
+/// there would make the modules mutually dependent.
 impl PrivateKey {
     /// Unlocks the private key and returns the public key that belongs to it.
     ///
@@ -981,8 +1042,8 @@ impl PrivateKey {
     ///
     /// The returned key is the `public_material` the file itself stores.
     /// `FORMAT.md` §8 requires a reader to reject a `private.key` whose stored
-    /// public material is not `X25519(secret_material, basepoint)`, so the
-    /// value is evidence about the pair rather than about one half of it. It
+    /// public material is not the public key its secret yields, so the value
+    /// is evidence about the pair rather than about one half of it. It
     /// carries this build's writer keypair suite, which every readable
     /// `private.key` belongs to (`FORMAT.md` §11.2).
     ///
@@ -1006,8 +1067,8 @@ impl PrivateKey {
     /// matching resource-cap error. Returns
     /// [`CryptoError::KeyFileUnlockFailed`] for a wrong passphrase or modified
     /// cleartext, which the AEAD cannot tell apart,
-    /// [`CryptoError::UnsupportedKeyType`] for a key file that wraps a
-    /// non-X25519 secret, [`CryptoError::InvalidInput`] for a passphrase
+    /// [`CryptoError::UnsupportedKeyType`] for a key file of a key type this
+    /// build does not support, [`CryptoError::InvalidInput`] for a passphrase
     /// outside the `FORMAT.md` §2.2 bound of 1 to 4,096 bytes,
     /// [`CryptoError::InputPath`] when the file does not exist and
     /// [`CryptoError::Io`] for any other filesystem failure, and the same
@@ -1040,9 +1101,9 @@ impl PrivateKey {
         key_read_limits: KeyReadLimits,
         on_event: impl Fn(&ProgressEvent),
     ) -> Result<PublicKey, CryptoError> {
-        // The result is built with `PublicKey::from_x25519_bytes`, which tags
-        // the value with this build's writer keypair suite, because raw bytes
-        // carry no suite marker. That is only correct while every readable
+        // The result is built with `PublicKey::from_material`, which tags the
+        // value with this build's writer keypair suite, because raw key
+        // material carries no suite marker. That is only correct while every readable
         // `private.key` belongs to that suite: otherwise this method would
         // return an older-suite key tagged as the writer's, and
         // `to_recipient_string` would re-encode it under the wrong version
@@ -1058,7 +1119,7 @@ impl PrivateKey {
         // the fixed bound is a caller error, reported before the key file is
         // read, so both unlock routes answer it the same way.
         validate_passphrase(&passphrase)?;
-        let opened = recipient::native::x25519::open_x25519_key_file(
+        let opened = recipient::native::open_key_file(
             &key_file_path,
             &passphrase,
             Some(&kdf_limit),
@@ -1067,29 +1128,29 @@ impl PrivateKey {
         )?;
         // Both secrets have had their last use by this point: the unlock is the
         // passphrase's, and this operation never needs the key file's own
-        // secret. Drop them here rather than at the end of the function.
+        // secret, which `into_public_material` drops.
         drop(passphrase);
-        drop(opened.secret);
-        PublicKey::from_x25519_bytes(opened.public)
+        Ok(PublicKey::from_material(opened.into_public_material()))
     }
 }
 
 // ─── Key generation ─────────────────────────────────────────────────────────
 
-/// Builder for X25519 key-pair generation.
+/// Builder for key-pair generation.
 ///
 /// Mirrors the [`Encryptor`] builder pattern: pick the passphrase at
-/// construction, optionally override the Argon2id parameters used to
-/// seal the resulting `private.key`, then call [`KeyPairGenerator::write`]
-/// with the destination directory.
+/// construction, optionally choose the [`KeyType`] and override the Argon2id
+/// parameters used to seal the resulting `private.key`, then call
+/// [`KeyPairGenerator::write`] with the destination directory.
 ///
 /// The free function [`generate_key_pair`] is a thin convenience wrapper
-/// around this builder for callers that do not need to override KDF
-/// parameters.
+/// around this builder for callers that want the default X25519 key pair and
+/// KDF parameters.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct KeyPairGenerator {
     passphrase: Passphrase,
+    key_type: KeyType,
     kdf_params: Option<KdfParams>,
     kdf_limit: Option<KdfLimit>,
 }
@@ -1103,9 +1164,21 @@ impl KeyPairGenerator {
     pub fn with_passphrase(passphrase: Passphrase) -> Self {
         Self {
             passphrase,
+            key_type: KeyType::default(),
             kdf_params: None,
             kdf_limit: None,
         }
+    }
+
+    /// Sets the kind of key pair to generate. If unset, the generator makes a
+    /// [`KeyType::X25519`] key pair.
+    ///
+    /// [`KeyType::X25519MlKem768`] makes a hybrid post-quantum key pair. Its
+    /// `public.key` holds a recipient string of 2,017 characters, which the
+    /// default [`KeyReadLimits`] admit.
+    pub fn key_type(mut self, key_type: KeyType) -> Self {
+        self.key_type = key_type;
+        self
     }
 
     /// Overrides the Argon2id parameters used to seal `private.key`.
@@ -1158,8 +1231,8 @@ impl KeyPairGenerator {
         self
     }
 
-    /// Generates an X25519 key pair and writes `private.key` and `public.key`
-    /// into `output_dir`, creating the directory and missing parents if needed.
+    /// Generates a key pair of the chosen [`KeyType`] and writes `private.key`
+    /// and `public.key` into `output_dir`, creating the directory and missing parents if needed.
     /// Choose a private directory whose path ancestry untrusted processes
     /// cannot modify. Existing key files are rejected.
     ///
@@ -1209,6 +1282,7 @@ impl KeyPairGenerator {
         let (private_key_path, public_key_path, recipient_string, fingerprint) =
             protocol::generate_key_pair(
                 self.passphrase,
+                self.key_type,
                 &kdf_params,
                 Some(&kdf_limit),
                 output_dir.as_ref(),
@@ -1231,8 +1305,9 @@ impl KeyPairGenerator {
 /// final paths, recipient string, and SHA3-256 fingerprint of the public key.
 ///
 /// Thin convenience wrapper around [`KeyPairGenerator`]. Callers that
-/// need to override Argon2id parameters should use the builder directly:
-/// `KeyPairGenerator::with_passphrase(pass).kdf_params(p).write(dir, ev)`.
+/// need a post-quantum key pair or to override Argon2id parameters should use
+/// the builder directly:
+/// `KeyPairGenerator::with_passphrase(pass).key_type(t).kdf_params(p).write(dir, ev)`.
 ///
 /// # Errors
 ///
@@ -1286,8 +1361,8 @@ pub fn generate_key_pair(
 /// and the header parses and classifies cleanly. The mode is derived from
 /// the recipient list: exactly one native `argon2id` recipient maps to
 /// [`UnauthenticatedRecipientMode::Passphrase`], and one or more supported
-/// `x25519` recipients with no `argon2id` recipient map to
-/// [`UnauthenticatedRecipientMode::PublicKey`].
+/// public-key recipients (`x25519` or `x25519-mlkem768`) with no `argon2id`
+/// recipient map to [`UnauthenticatedRecipientMode::PublicKey`].
 ///
 /// # Errors
 ///
@@ -1455,8 +1530,8 @@ pub fn escape_path_for_display(path: impl AsRef<Path>) -> String {
 /// even when it is shorter than the fixed header. The cleartext structure is
 /// then checked in this order: the size of the 90-byte fixed header, magic
 /// bytes, key-file kind, version, flags, length fields, KDF parameters, total
-/// file size, type name, and the X25519 public-material and wrapped-secret
-/// lengths. A file whose size differs from what its header declares is
+/// file size, type name, and the public-material and wrapped-secret lengths
+/// of its key type. A file whose size differs from what its header declares is
 /// therefore malformed whatever its type name. This does **not** attempt to
 /// decrypt the key and does not require a passphrase.
 ///
@@ -1480,7 +1555,7 @@ pub fn validate_private_key_file(key_file: impl AsRef<Path>) -> Result<(), Crypt
         key_file.as_ref(),
         KeyReadLimits::PRIVATE_KEY_WRAPPED_SECRET_LEN_STRUCTURAL_MAX,
     )?;
-    recipient::native::x25519::validate_private_key_shape(&data)
+    recipient::native::validate_private_key_shape(&data)
 }
 
 /// Validates that a file is a well-formed FerroCrypt `public.key`

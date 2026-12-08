@@ -1,7 +1,7 @@
 //! XChaCha20-Poly1305 single-shot seal/open helpers.
 //!
-//! Used to wrap the per-file `file_key` inside recipient bodies (both
-//! `argon2id` and `x25519`) and to seal secret key material in `private.key`. AEAD
+//! Used to wrap the per-file `file_key` inside every native recipient body and
+//! to seal secret key material in `private.key`. AEAD
 //! nonce sizes for the wrap step live here too so the nonce shape and
 //! the AEAD primitive share a single source of truth.
 

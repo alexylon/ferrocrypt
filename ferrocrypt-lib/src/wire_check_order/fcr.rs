@@ -189,19 +189,32 @@ fn pass(check: Fcr) -> Option<Pass> {
 }
 
 /// Every native recipient type, in registry order.
-const NATIVE_TYPES: [NativeRecipientType; 2] = {
+const NATIVE_TYPES: [NativeRecipientType; 3] = {
     // A new type stops the build here until it is listed.
     match NativeRecipientType::Argon2id {
-        NativeRecipientType::Argon2id | NativeRecipientType::X25519 => {}
+        NativeRecipientType::Argon2id
+        | NativeRecipientType::X25519
+        | NativeRecipientType::X25519MlKem768 => {}
     }
-    [NativeRecipientType::Argon2id, NativeRecipientType::X25519]
+    [
+        NativeRecipientType::Argon2id,
+        NativeRecipientType::X25519,
+        NativeRecipientType::X25519MlKem768,
+    ]
 };
 
 /// The step-8 content check of a native type.
+///
+/// The list covers the native types of the corpus baseline. `x25519-mlkem768`
+/// came later, so no frozen case holds an entry of it, and one that did would
+/// need checks of its own here.
 fn content_check(native: NativeRecipientType) -> Fcr {
     match native {
         NativeRecipientType::Argon2id => Argon2idContent,
         NativeRecipientType::X25519 => X25519Content,
+        NativeRecipientType::X25519MlKem768 => {
+            panic!("the frozen corpus holds no x25519-mlkem768 entry")
+        }
     }
 }
 
@@ -1163,6 +1176,9 @@ fn credential_breaks(
                             )
                     })
                     .then_some(KeyAgreement),
+                NativeRecipientType::X25519MlKem768 => {
+                    panic!("the corpus credentials open argon2id and x25519 entries only")
+                }
             };
             broken.uncertain.extend(doubtful.map(|check| (check, None)));
             continue;

@@ -4,14 +4,14 @@ version = "0.4.1"
 edition = "2021"
 rust-version = "1.87"
 
-description = "Recipient-oriented file and directory encryption: passphrase (Argon2id) and X25519 public-key recipients, XChaCha20-Poly1305 STREAM payloads, HKDF-SHA3-256 / HMAC-SHA3-256 key derivation and authentication."
+description = "Recipient-oriented file and directory encryption: passphrase (Argon2id), X25519, and post-quantum X-Wing (ML-KEM-768 + X25519) public-key recipients, XChaCha20-Poly1305 STREAM payloads, HKDF-SHA3-256 / HMAC-SHA3-256 key derivation and authentication."
 authors = ["Alexander Alexandrov"]
 license = "GPL-3.0-only"
 readme = "../README.md"
 repository = "https://github.com/alexylon/ferrocrypt"
 homepage = "https://ferrocrypt.app"
 documentation = "https://docs.rs/ferrocrypt"
-keywords = ["cryptography", "encryption", "chacha20poly1305", "argon2", "X25519"]
+keywords = ["cryptography", "encryption", "post-quantum", "argon2", "X25519"]
 categories = ["cryptography"]
 publish = true
 # Test-only fixtures; the private.key among them is not a real secret.
@@ -28,6 +28,12 @@ unstable-fuzzing = []
 
 [dependencies]
 x25519-dalek = { version = "3", features = ["static_secrets"] }
+# X-Wing (FORMAT.md §2.5): the ML-KEM-768 + X25519 hybrid behind the
+# `x25519-mlkem768` recipient. `hazmat` documents the encapsulation that takes
+# its randomness as an argument, which lets every random byte come from the
+# same source as the rest of the crate; `zeroize` wipes the seed on drop. It
+# pulls in sha3 0.12 beside the 0.11 that hmac and hkdf require.
+x-wing = { version = "0.1.1", features = ["hazmat", "zeroize"] }
 zeroize = "1"
 thiserror = "2"
 chacha20poly1305 = { version = "0.10", features = ["std", "stream"] }

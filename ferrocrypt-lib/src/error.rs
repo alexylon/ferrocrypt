@@ -12,8 +12,9 @@ use crate::recipient::policy::MixingPolicy;
 /// message. The longest interpolating message (`IncompatibleRecipients`)
 /// has 41 chars of fixed wording, leaving 23 within the 64-char desktop
 /// status-line budget enforced by
-/// `tests::user_facing_messages_fit_status_line_budget`; 13 are used.
-const TYPE_NAME_DISPLAY_MAX: usize = 13;
+/// `tests::user_facing_messages_fit_status_line_budget`; 15 are used, the
+/// length of the longest native type name, so a native name is never cut.
+const TYPE_NAME_DISPLAY_MAX: usize = 15;
 const _: () = assert!(TYPE_NAME_DISPLAY_MAX >= 1);
 
 /// Escapes `s` into `w` and limits the result to `max` displayed
@@ -1393,15 +1394,15 @@ mod tests {
             "Decryption failed: file header was modified or corrupted"
         );
         // `type_name` is intentionally over `TYPE_NAME_DISPLAY_MAX` to
-        // exercise truncation: a 14-char input renders as 12 chars +
-        // `…` (= 13 chars total), keeping the full message under the
+        // exercise truncation: a 16-char input renders as 14 chars +
+        // `…` (= 15 chars total), keeping the full message under the
         // 64-char desktop budget.
         assert_eq!(
             CryptoError::UnknownCriticalRecipient {
-                type_name: "mlkem768x25519".to_owned()
+                type_name: "mlkem1024x448xyz".to_owned()
             }
             .to_string(),
-            "Unsupported recipient `mlkem768x255…`"
+            "Unsupported recipient `mlkem1024x448x…`"
         );
         assert_eq!(
             CryptoError::NoSupportedRecipient.to_string(),
@@ -1435,21 +1436,21 @@ mod tests {
             .to_string(),
             "Recipient `argon2id` mixed with another recipient"
         );
-        // Worst-case truncation: a 14-char `type_name` renders as
-        // 12 chars + `…` = 13 chars total inside the message, holding
+        // Worst-case truncation: a 16-char `type_name` renders as
+        // 14 chars + `…` = 15 chars total inside the message, holding
         // the rendered output under the 64-char desktop budget.
         assert_eq!(
             CryptoError::IncompatibleRecipients {
-                type_name: "mlkem768x25519".to_owned(),
+                type_name: "mlkem1024x448xyz".to_owned(),
                 policy: MixingPolicy::Exclusive,
             }
             .to_string(),
-            "Recipient `mlkem768x255…` mixed with another recipient"
+            "Recipient `mlkem1024x448x…` mixed with another recipient"
         );
         // The new Custom variant projects through Display the same way
         // — the `compatibility_class` payload is structured diagnostic
         // detail for programmatic consumers, not part of the
-        // user-facing message. (15-char input renders as 12 chars + `…`.)
+        // user-facing message. A native name renders whole.
         assert_eq!(
             CryptoError::IncompatibleRecipients {
                 type_name: "x25519-mlkem768".to_owned(),
@@ -1458,7 +1459,7 @@ mod tests {
                 },
             }
             .to_string(),
-            "Recipient `x25519-mlkem…` mixed with another recipient"
+            "Recipient `x25519-mlkem768` mixed with another recipient"
         );
         assert_eq!(
             CryptoError::PayloadTampered.to_string(),
@@ -1972,11 +1973,14 @@ mod tests {
     #[test]
     fn type_name_in_error_is_escaped_not_emitted_raw() {
         let msg = CryptoError::IncompatibleRecipients {
-            type_name: "\u{1b}\u{202e}".to_owned(),
+            type_name: "\u{1b}\u{202e}\u{7}".to_owned(),
             policy: MixingPolicy::Exclusive,
         }
         .to_string();
-        assert_eq!(msg, "Recipient `\\u{1b}…` mixed with another recipient");
+        assert_eq!(
+            msg,
+            "Recipient `\\u{1b}\\u{202e}…` mixed with another recipient"
+        );
         assert!(!msg.contains('\u{1b}'), "raw ESC must not appear: {msg:?}");
         assert!(msg.chars().count() <= 64, "message over budget: {msg}");
     }
@@ -2005,6 +2009,25 @@ mod tests {
         }
         .to_string();
         assert_eq!(msg, "Unsupported key type `mlkem768`");
+    }
+
+    /// Every native type name renders whole in an error message. The match
+    /// stops the build when a native type is added, so its name is checked.
+    #[test]
+    fn native_type_names_display_whole() {
+        use crate::recipient::policy::NativeRecipientType::{
+            self, Argon2id, X25519, X25519MlKem768,
+        };
+
+        for native in [Argon2id, X25519, X25519MlKem768] {
+            match native {
+                NativeRecipientType::Argon2id
+                | NativeRecipientType::X25519
+                | NativeRecipientType::X25519MlKem768 => {}
+            }
+            let name = native.type_name();
+            assert_eq!(DisplayableTypeName(name).to_string(), name);
+        }
     }
 
     /// Budget: every static user-facing `CryptoError` message — plus
@@ -2140,13 +2163,13 @@ mod tests {
             }
             .to_string(),
         );
-        // Truncated `type_name` upper bound: 14 chars in, 13 chars
-        // out (`mlkem768x255…`), exercising the budget on the
-        // longest plausibly-rendered Exclusive-policy native name.
+        // Truncated `type_name` upper bound: 16 chars in, 15 chars
+        // out (`mlkem1024x448x…`), exercising the budget on the
+        // longest renderable name.
         check(
             "IncompatibleRecipients(truncated, Exclusive)",
             &CryptoError::IncompatibleRecipients {
-                type_name: "mlkem768x25519".to_owned(),
+                type_name: "mlkem1024x448xyz".to_owned(),
                 policy: MixingPolicy::Exclusive,
             }
             .to_string(),
@@ -2161,8 +2184,7 @@ mod tests {
         );
         // Same budget assertion against the Custom variant — the
         // structured `compatibility_class` payload doesn't widen the
-        // user-facing message, but lock the worst-case `type_name`
-        // truncation against a plausibly-rendered PQ class so a
+        // user-facing message — with the longest native `type_name`, so a
         // future Display-impl change cannot regress the budget.
         check(
             "IncompatibleRecipients(truncated, Custom)",

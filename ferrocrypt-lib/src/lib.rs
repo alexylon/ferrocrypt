@@ -91,6 +91,10 @@
 //!   [`Encryptor::with_public_keys`] when the sender should encrypt to one or
 //!   more public recipient keys. Decryption requires a matching [`PrivateKey`]
 //!   file and that key file's passphrase. This does not authenticate the sender.
+//!   A key pair is classical X25519 by default; [`KeyPairGenerator::key_type`]
+//!   with [`KeyType::X25519MlKem768`] makes a hybrid post-quantum one, whose
+//!   files stay confidential even against a future quantum computer. One file
+//!   takes recipients of one [`KeyType`] only.
 //!
 //! ## Format compatibility
 //!
@@ -188,6 +192,7 @@ pub use crate::container::HeaderReadLimits;
 pub use crate::crypto::kdf::{ARGON2_SALT_SIZE, KDF_PARAMS_SIZE, KdfLimit, KdfParams};
 pub use crate::error::{CryptoError, FormatDefect, InvalidKdfParams, UnsupportedVersion};
 pub use crate::format::{ENCRYPTED_EXTENSION, FCR_FILE_V1_VERSION, FCR_FILE_VERSION, MAGIC};
+pub use crate::key::KeyType;
 pub use crate::key::files::{PRIVATE_KEY_FILENAME, PUBLIC_KEY_FILENAME};
 pub use crate::key::limits::KeyReadLimits;
 pub use crate::key::private::{PRIVATE_KEY_V1_VERSION, PRIVATE_KEY_VERSION};
@@ -215,8 +220,8 @@ pub enum UnauthenticatedRecipientMode {
     /// File contains exactly one native `argon2id` recipient and is decrypted
     /// with a passphrase.
     Passphrase,
-    /// File contains one or more native `x25519` public-key recipients and is
-    /// decrypted with a matching [`PrivateKey`].
+    /// File contains one or more native public-key recipients (`x25519` or
+    /// `x25519-mlkem768`) and is decrypted with a matching [`PrivateKey`].
     PublicKey,
 }
 
@@ -270,7 +275,8 @@ pub struct AuthenticatedRecipientMode {
 pub enum AuthenticatedRecipientModeKind {
     /// File was sealed with a passphrase recipient (`argon2id`).
     Passphrase,
-    /// File was sealed to one or more public-key recipients (`x25519`).
+    /// File was sealed to one or more public-key recipients (`x25519` or
+    /// `x25519-mlkem768`).
     PublicKey,
 }
 

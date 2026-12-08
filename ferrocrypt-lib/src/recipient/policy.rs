@@ -24,7 +24,7 @@
 use crate::CryptoError;
 use crate::error::FormatDefect;
 use crate::recipient::entry::RecipientEntry;
-use crate::recipient::native::{argon2id, x25519};
+use crate::recipient::native::{argon2id, x25519, x25519_mlkem768};
 
 /// Registered native recipient types supported by this implementation.
 ///
@@ -39,6 +39,9 @@ pub(crate) enum NativeRecipientType {
     Argon2id = 0,
     /// X25519 public-key recipient. See [`crate::recipient::native::x25519`].
     X25519 = 1,
+    /// Hybrid post-quantum public-key recipient. See
+    /// [`crate::recipient::native::x25519_mlkem768`].
+    X25519MlKem768 = 2,
 }
 
 impl NativeRecipientType {
@@ -51,6 +54,7 @@ impl NativeRecipientType {
         match name {
             argon2id::TYPE_NAME => Some(Self::Argon2id),
             x25519::TYPE_NAME => Some(Self::X25519),
+            x25519_mlkem768::TYPE_NAME => Some(Self::X25519MlKem768),
             _ => None,
         }
     }
@@ -60,6 +64,7 @@ impl NativeRecipientType {
         match self {
             Self::Argon2id => argon2id::TYPE_NAME,
             Self::X25519 => x25519::TYPE_NAME,
+            Self::X25519MlKem768 => x25519_mlkem768::TYPE_NAME,
         }
     }
 
@@ -68,6 +73,7 @@ impl NativeRecipientType {
         match self {
             Self::Argon2id => argon2id::BODY_LENGTH,
             Self::X25519 => x25519::BODY_LENGTH,
+            Self::X25519MlKem768 => x25519_mlkem768::BODY_LENGTH,
         }
     }
 
@@ -76,7 +82,8 @@ impl NativeRecipientType {
     /// whose content is structurally invalid, with no credential, KDF,
     /// or key agreement. `argon2id` rejects `kdf_params` outside the
     /// `FORMAT.md` §2.2 bounds; `x25519` rejects an all-zero or
-    /// non-canonical ephemeral public key.
+    /// non-canonical ephemeral public key, and `x25519-mlkem768` the same
+    /// for the X25519 value that ends its ciphertext.
     ///
     /// Two obligations bind every implementation of this hook, because
     /// [`classify_recipient_mode`] settles a rejected file's diagnostic
@@ -88,7 +95,7 @@ impl NativeRecipientType {
     /// - Given that precondition, the hook MUST report a single
     ///   diagnostic class, so which entry of a type failed cannot
     ///   change the class (`FORMAT.md` §3.7). `argon2id` reports
-    ///   `invalid_kdf_parameters` and `x25519` reports
+    ///   `invalid_kdf_parameters`; `x25519` and `x25519-mlkem768` report
     ///   `malformed_recipient_entry`.
     ///
     /// The work MUST stay bounded by the body length: the caller runs
@@ -99,6 +106,7 @@ impl NativeRecipientType {
         match self {
             Self::Argon2id => argon2id::validate_body_preflight(body),
             Self::X25519 => x25519::validate_body_preflight(body),
+            Self::X25519MlKem768 => x25519_mlkem768::validate_body_preflight(body),
         }
     }
 
@@ -111,6 +119,7 @@ impl NativeRecipientType {
         match self {
             Self::Argon2id => NativeMixingRule::exclusive(),
             Self::X25519 => NativeMixingRule::public_key_mixable(),
+            Self::X25519MlKem768 => NativeMixingRule::post_quantum(),
         }
     }
 
@@ -121,7 +130,7 @@ impl NativeRecipientType {
     pub(crate) const fn recipient_mode(self) -> crate::UnauthenticatedRecipientMode {
         match self {
             Self::Argon2id => crate::UnauthenticatedRecipientMode::Passphrase,
-            Self::X25519 => crate::UnauthenticatedRecipientMode::PublicKey,
+            Self::X25519 | Self::X25519MlKem768 => crate::UnauthenticatedRecipientMode::PublicKey,
         }
     }
 }
@@ -195,9 +204,9 @@ impl NativeMixingRule {
     /// unconstrained compatibility group.
     pub(crate) const PUBLIC_KEY_CLASS: &'static str = "public-key";
 
-    /// Reserved compatibility class for native post-quantum or hybrid
-    /// recipients. No current native recipient uses it.
-    #[allow(dead_code)] // referenced by the upcoming PQ recipient PR
+    /// Class for native post-quantum and hybrid post-quantum recipients,
+    /// which a classical recipient must not join. Currently:
+    /// `x25519-mlkem768`.
     pub(crate) const POST_QUANTUM_CLASS: &'static str = "postquantum";
 
     /// `argon2id`-style rule: the type must be the only entry in the
@@ -215,10 +224,9 @@ impl NativeMixingRule {
         }
     }
 
-    /// Future native PQ / hybrid-PQ rule: post-quantum compatibility
-    /// class, no cardinality constraint. Diagnostic projection is
+    /// `x25519-mlkem768`-style rule: post-quantum compatibility class,
+    /// no cardinality constraint. Diagnostic projection is
     /// [`MixingPolicy::Custom { compatibility_class: "postquantum" }`].
-    #[allow(dead_code)] // referenced by the upcoming PQ recipient PR
     pub(crate) const fn post_quantum() -> Self {
         Self::Class {
             name: Self::POST_QUANTUM_CLASS,
@@ -286,26 +294,54 @@ impl NativeMixingRule {
 pub(crate) fn enforce_recipient_mixing_policy(
     entries: &[RecipientEntry],
 ) -> Result<(), CryptoError> {
-    // The mixing-rule table on `NativeRecipientType::mixing_rule` is the
-    // single source of truth. Adding a new native type means adding one
-    // arm there; this function does not need to be edited.
     // Unknown non-critical entries are not enforcement subjects and are
     // left out by `supported_entries`. Critical unknowns were rejected by
     // `classify_recipient_mode` before this function ran.
-    let mut control: Option<(&RecipientEntry, NativeMixingRule)> = None;
-    for (entry, ty) in supported_entries(entries) {
+    enforce_mixing_rules(
+        supported_entries(entries).map(|(entry, native)| (entry.type_name.as_str(), native)),
+        entries.len(),
+    )
+}
+
+/// Writer-side counterpart of [`enforce_recipient_mixing_policy`] for the
+/// native types of a recipient list about to be written. It applies the
+/// same rules and reports a violation with the same `type_name` and
+/// [`MixingPolicy`], so a writer refuses exactly the lists a reader would
+/// refuse, in the same words.
+pub(crate) fn enforce_native_mixing_policy(
+    recipients: &[NativeRecipientType],
+) -> Result<(), CryptoError> {
+    enforce_mixing_rules(
+        recipients
+            .iter()
+            .map(|native| (native.type_name(), *native)),
+        recipients.len(),
+    )
+}
+
+/// The mixing rules over the supported entries of a list of `entry_count`
+/// entries, each given as its type name and native type.
+fn enforce_mixing_rules<'a>(
+    supported: impl Iterator<Item = (&'a str, NativeRecipientType)>,
+    entry_count: usize,
+) -> Result<(), CryptoError> {
+    // The mixing-rule table on `NativeRecipientType::mixing_rule` is the
+    // single source of truth. Adding a new native type means adding one
+    // arm there; this function does not need to be edited.
+    let mut control: Option<(&str, NativeMixingRule)> = None;
+    for (type_name, ty) in supported {
         let rule = ty.mixing_rule();
 
-        if rule.requires_single_entry() && entries.len() != 1 {
+        if rule.requires_single_entry() && entry_count != 1 {
             return Err(CryptoError::IncompatibleRecipients {
-                type_name: entry.type_name.clone(),
+                type_name: type_name.to_owned(),
                 policy: rule.diagnostic_policy(),
             });
         }
 
         match control {
-            None => control = Some((entry, rule)),
-            Some((first_entry, first_rule)) => match (first_rule, rule) {
+            None => control = Some((type_name, rule)),
+            Some((first_type_name, first_rule)) => match (first_rule, rule) {
                 // Same compatibility class: compatible. Control stays
                 // on the first entry so a third clashing entry is
                 // still reported against the original.
@@ -316,23 +352,23 @@ pub(crate) fn enforce_recipient_mixing_policy(
                 // identifies the recipient with the more specific
                 // compatibility class.
                 (NativeMixingRule::Class { .. }, NativeMixingRule::Class { .. }) => {
-                    let (reported_entry, reported_rule) =
+                    let (reported_type_name, reported_rule) =
                         if rule.diagnostic_policy() != MixingPolicy::PublicKeyMixable {
-                            (entry, rule)
+                            (type_name, rule)
                         } else {
-                            (first_entry, first_rule)
+                            (first_type_name, first_rule)
                         };
                     return Err(CryptoError::IncompatibleRecipients {
-                        type_name: reported_entry.type_name.clone(),
+                        type_name: reported_type_name.to_owned(),
                         policy: reported_rule.diagnostic_policy(),
                     });
                 }
                 // A `SingleEntry` rule on either side cannot reach this
                 // arm: the cardinality check at the start of each
                 // iteration rejects any single-entry rule whenever
-                // `entries.len() != 1`, and we only enter the
+                // `entry_count != 1`, and we only enter the
                 // class-comparison arm when a previous entry has
-                // already been processed (so `entries.len() >= 2`).
+                // already been processed (so `entry_count >= 2`).
                 // Fail closed if the invariant ever breaks instead of
                 // accepting silently.
                 (NativeMixingRule::SingleEntry, _) | (_, NativeMixingRule::SingleEntry) => {
@@ -390,8 +426,9 @@ pub(crate) fn count_supported_recipients(entries: &[RecipientEntry]) -> usize {
 /// 2. Run the `FORMAT.md` §3.7 step-8 preflight over the supported
 ///    native entries in two passes, the second of which starts only
 ///    once the first has covered every entry. Pass one rejects
-///    `recipient_flags != 0` (per `FORMAT.md` §3.4: "Native `argon2id`
-///    and `x25519` entries MUST have `recipient_flags = 0`") and a
+///    `recipient_flags != 0` (per `FORMAT.md` §3.4: "Native `argon2id`,
+///    `x25519`, and `x25519-mlkem768` entries MUST have
+///    `recipient_flags = 0`") and a
 ///    body length that is not the exact native length, both with
 ///    [`CryptoError::InvalidFormat`] /
 ///    [`FormatDefect::MalformedRecipientEntry`]. Pass two runs
@@ -531,6 +568,14 @@ mod tests {
             argon2id::TYPE_NAME
         );
         assert_eq!(NativeRecipientType::X25519.type_name(), x25519::TYPE_NAME);
+        assert_eq!(
+            NativeRecipientType::from_type_name(x25519_mlkem768::TYPE_NAME),
+            Some(NativeRecipientType::X25519MlKem768)
+        );
+        assert_eq!(
+            NativeRecipientType::X25519MlKem768.type_name(),
+            x25519_mlkem768::TYPE_NAME
+        );
     }
 
     #[test]
@@ -548,6 +593,10 @@ mod tests {
             argon2id::BODY_LENGTH
         );
         assert_eq!(NativeRecipientType::X25519.body_len(), x25519::BODY_LENGTH);
+        assert_eq!(
+            NativeRecipientType::X25519MlKem768.body_len(),
+            x25519_mlkem768::BODY_LENGTH
+        );
     }
 
     /// `FORMAT.md` §3.7 lets the registry index alone decide what a
@@ -588,6 +637,17 @@ mod tests {
                 other => panic!("x25519 body check reports one class, got {other:?}"),
             }
         }
+
+        for value in [
+            [0u8; x25519::PUBLIC_KEY_SIZE],
+            [0xFFu8; x25519::PUBLIC_KEY_SIZE],
+        ] {
+            let body = x25519_mlkem768_entry_with_ciphertext_value(&value).body;
+            match NativeRecipientType::X25519MlKem768.validate_body(&body) {
+                Err(CryptoError::InvalidFormat(FormatDefect::MalformedRecipientEntry)) => {}
+                other => panic!("x25519-mlkem768 body check reports one class, got {other:?}"),
+            }
+        }
     }
 
     /// The registry index is the `FORMAT.md` §4 tie-break for step 8,
@@ -597,7 +657,9 @@ mod tests {
     fn native_registry_indices_match_the_specification() {
         assert_eq!(NativeRecipientType::Argon2id as u8, 0);
         assert_eq!(NativeRecipientType::X25519 as u8, 1);
+        assert_eq!(NativeRecipientType::X25519MlKem768 as u8, 2);
         assert!(NativeRecipientType::Argon2id < NativeRecipientType::X25519);
+        assert!(NativeRecipientType::X25519 < NativeRecipientType::X25519MlKem768);
     }
 
     #[test]
@@ -626,11 +688,12 @@ mod tests {
     /// Confirm the [`NativeMixingRule::post_quantum`] / [`NativeMixingRule::POST_QUANTUM_CLASS`]
     /// constants project to the documented public diagnostic shape.
     /// Locks in the `Custom { compatibility_class: "postquantum" }`
-    /// wording so the upcoming `x25519-mlkem768` recipient PR does not
-    /// silently drift the class identifier.
+    /// wording `x25519-mlkem768` reports, so the class identifier cannot
+    /// drift.
     #[test]
     fn post_quantum_rule_projects_to_custom_diagnostic() {
         let rule = NativeMixingRule::post_quantum();
+        assert_eq!(NativeRecipientType::X25519MlKem768.mixing_rule(), rule);
         assert_eq!(
             rule,
             NativeMixingRule::Class {
@@ -659,6 +722,10 @@ mod tests {
         );
         assert_eq!(
             NativeRecipientType::X25519.recipient_mode(),
+            crate::UnauthenticatedRecipientMode::PublicKey
+        );
+        assert_eq!(
+            NativeRecipientType::X25519MlKem768.recipient_mode(),
             crate::UnauthenticatedRecipientMode::PublicKey
         );
     }
@@ -710,6 +777,27 @@ mod tests {
         entry
     }
 
+    fn x25519_mlkem768_entry() -> RecipientEntry {
+        // As in `x25519_entry`, the 0x11 filler makes the X25519 value
+        // that ends the ciphertext non-zero and canonical.
+        RecipientEntry::native(
+            NativeRecipientType::X25519MlKem768,
+            vec![0x11u8; x25519_mlkem768::BODY_LENGTH],
+        )
+        .unwrap()
+    }
+
+    /// Companion of [`x25519_mlkem768_entry`] whose ciphertext ends with
+    /// `value` in place of its X25519 value.
+    fn x25519_mlkem768_entry_with_ciphertext_value(
+        value: &[u8; x25519::PUBLIC_KEY_SIZE],
+    ) -> RecipientEntry {
+        let mut entry = x25519_mlkem768_entry();
+        let end = x25519_mlkem768::CIPHERTEXT_SIZE;
+        entry.body[end - x25519::PUBLIC_KEY_SIZE..end].copy_from_slice(value);
+        entry
+    }
+
     fn unknown_entry(name: &str, critical: bool) -> RecipientEntry {
         RecipientEntry {
             type_name: name.to_string(),
@@ -744,6 +832,79 @@ mod tests {
     #[test]
     fn enforce_mixing_accepts_multiple_x25519() {
         enforce_recipient_mixing_policy(&[x25519_entry(), x25519_entry()]).unwrap();
+    }
+
+    #[test]
+    fn enforce_mixing_accepts_multiple_x25519_mlkem768() {
+        enforce_recipient_mixing_policy(&[x25519_mlkem768_entry(), x25519_mlkem768_entry()])
+            .unwrap();
+    }
+
+    /// A classical `x25519` entry cannot join post-quantum ones, in
+    /// either order, and the report names the post-quantum side with its
+    /// class, as it does on the writer side.
+    #[test]
+    fn enforce_mixing_rejects_x25519_with_x25519_mlkem768() {
+        for entries in [
+            [x25519_entry(), x25519_mlkem768_entry()],
+            [x25519_mlkem768_entry(), x25519_entry()],
+        ] {
+            for result in [
+                enforce_recipient_mixing_policy(&entries),
+                classify_recipient_mode(&entries).map(|_| ()),
+            ] {
+                match result {
+                    Err(CryptoError::IncompatibleRecipients { type_name, policy }) => {
+                        assert_eq!(type_name, x25519_mlkem768::TYPE_NAME);
+                        assert_eq!(
+                            policy,
+                            MixingPolicy::Custom {
+                                compatibility_class: NativeMixingRule::POST_QUANTUM_CLASS,
+                            }
+                        );
+                    }
+                    other => panic!("expected IncompatibleRecipients, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    /// The writer-side check refuses the lists the reader refuses, with the
+    /// same report, and accepts the lists it accepts.
+    #[test]
+    fn writer_mixing_check_matches_the_reader() {
+        use NativeRecipientType::{Argon2id, X25519, X25519MlKem768};
+
+        let entry = |native: NativeRecipientType| match native {
+            Argon2id => argon2id_entry(),
+            X25519 => x25519_entry(),
+            X25519MlKem768 => x25519_mlkem768_entry(),
+        };
+        let types = [Argon2id, X25519, X25519MlKem768];
+        let mut lists: Vec<Vec<NativeRecipientType>> = types.iter().map(|t| vec![*t]).collect();
+        for first in types {
+            for second in types {
+                lists.push(vec![first, second]);
+                for third in types {
+                    lists.push(vec![first, second, third]);
+                }
+            }
+        }
+        for list in lists {
+            let entries: Vec<RecipientEntry> = list.iter().map(|native| entry(*native)).collect();
+            let writer = enforce_native_mixing_policy(&list).map_err(|err| format!("{err:?}"));
+            let reader =
+                enforce_recipient_mixing_policy(&entries).map_err(|err| format!("{err:?}"));
+            assert_eq!(writer, reader, "{list:?}");
+        }
+    }
+
+    #[test]
+    fn classify_returns_public_key_for_x25519_mlkem768() {
+        assert_eq!(
+            classify_recipient_mode(&[x25519_mlkem768_entry(), x25519_mlkem768_entry()]).unwrap(),
+            crate::UnauthenticatedRecipientMode::PublicKey
+        );
     }
 
     /// Helper: assert `err` is the `IncompatibleRecipients` variant
@@ -888,8 +1049,8 @@ mod tests {
         assert!(matches!(err, CryptoError::NoSupportedRecipient));
     }
 
-    /// FORMAT.md §3.4 mandates `recipient_flags = 0` on native
-    /// `argon2id` and `x25519` entries. A native entry with the
+    /// FORMAT.md §3.4 mandates `recipient_flags = 0` on every native
+    /// entry. A native entry with the
     /// critical bit set is structurally malformed and must be rejected
     /// at classify time — not just inside `protocol::decrypt`'s slot
     /// loop — so `probe_recipient_mode` and the cross-mode mismatch

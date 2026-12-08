@@ -36,7 +36,7 @@ the integration targets.
 | `fuzz_stream_decrypt` | STREAM-BE32 `DecryptReader` on raw ciphertext under a fixed key/nonce: chunk refill, exact-chunk one-byte peek, and classification of truncation, tampering, trailing data, and an empty final chunk after data; when an input decrypts, asserts deterministic re-encryption is byte-identical |
 | `fuzz_recipient_string_decode` | Generic typed-payload recipient-string decoder (two-argument form with a fuzzed length cap): arbitrary type names and key-material lengths, plus the canonical-padding re-encode check |
 | `fuzz_recipient_decode` | Bech32 `fcr1…` recipient string parser and internal SHA3-256 checksum |
-| `fuzz_public_key_file` | Complete `public.key` content grammar: key-kind routing, UTF-8, the optional trailing `LF`, other ASCII whitespace, and the X25519 type and length; accepted content must re-encode byte-for-byte through the public recipient-string API |
+| `fuzz_public_key_file` | Complete `public.key` content grammar: key-kind routing, UTF-8, the optional trailing `LF`, other ASCII whitespace, and the key type and the length and rules of its key material (`x25519` and `x25519-mlkem768` seeds); accepted content must re-encode byte-for-byte through the public recipient-string API |
 | `fuzz_probe_mode` | `probe_recipient_mode` top-level parser entry, end-to-end via a real temp file |
 
 ### Integration (secondary)
@@ -49,6 +49,7 @@ catch interaction bugs the parser-surface targets cannot see.
 |---|---|
 | `fuzz_symmetric_decrypt` | Drives arbitrary bytes through `Decryptor::open` and `PassphraseDecryptor::decrypt` (passphrase recipient mode); Argon2id capped at 8 MiB via `kdf_limit` so a crafted header cannot stall iterations |
 | `fuzz_hybrid_decrypt` | Drives arbitrary bytes through `Decryptor::open` and `PrivateKeyDecryptor::decrypt` (X25519 recipient mode), using a one-time keypair sealed at the 19 MiB writer floor with a matching `kdf_limit`, so the per-iteration `private.key` unlock stays cheap |
+| `fuzz_postquantum_decrypt` | The same pipeline with an `x25519-mlkem768` key pair, so X-Wing decapsulation of mutated ciphertexts is reached |
 
 ## Seed corpora
 
@@ -57,12 +58,13 @@ parser states on the first iteration: valid artifacts that sit behind a
 checksum or a structured encoding, plus selected rejection boundaries.
 `corpus/` is gitignored, so it starts empty on CI and fresh checkouts.
 
-The two decrypt targets need one artefact the others do not: a key pair
-their seeds are written to. `fixtures/hybrid/` holds a committed one,
-because a seed can only reach the payload region if the harness holds
-the matching private key — a harness generating its own key could never
-be handed a valid input. Delete that directory and regenerate to mint a
-new pair; the seeds are rewritten to it in the same pass.
+The two public-key decrypt targets need one artefact the others do not:
+a key pair their seeds are written to. `fixtures/hybrid/` and
+`fixtures/postquantum/` each hold a committed one, because a seed can
+only reach the payload region if the harness holds the matching private
+key — a harness generating its own key could never be handed a valid
+input. Delete a fixture directory and regenerate to mint a new pair; the
+seeds are rewritten to it in the same pass.
 
 Regenerate after any wire-format change:
 

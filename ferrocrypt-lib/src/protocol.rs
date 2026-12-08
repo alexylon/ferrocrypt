@@ -542,10 +542,10 @@ pub(crate) fn decrypt_session<I: DecryptionCredential>(
     // passphrase mode, that means the slot-loop Argon2id emission lives
     // inside `recipient::native::argon2id::unwrap`, which fires
     // `DerivingPassphraseWrapKey` only after the per-slot structural /
-    // resource-cap checks have passed. For the recipient (X25519) mode,
-    // the heaviest KDF (the `private.key` Argon2id unlock) already ran
+    // resource-cap checks have passed. For the public-key mode, the
+    // heaviest KDF (the `private.key` Argon2id unlock) already ran
     // *before* this function was entered — `PrivateKeyDecryptor::decrypt`
-    // calls `open_x25519_private_key` first, and that call emits
+    // calls `recipient::native::open_key_file` first, and that call emits
     // `UnlockingPrivateKey` at its own work boundary inside
     // `key::private::open_private_key`.
 
@@ -689,7 +689,9 @@ fn check_mode_matches_scheme<I: DecryptionCredential>(
 /// | PublicKey  | true       | `HeaderMacFailedAfterUnwrap { type_name }`  |
 ///
 /// `had_unwrap == false` means the file has at least one supported slot, but
-/// none opened with this credential. That is the `FORMAT.md` §12
+/// none opened with this credential, including when every supported slot is
+/// of the other public-key type, which the slot loop does not try with this
+/// credential. That is the `FORMAT.md` §12
 /// wrong-passphrase/key class (`RecipientUnwrapFailed`), not
 /// `NoSupportedRecipient` (no supported recipient type in the file). The
 /// rendered message keeps the credential-or-modified-file ambiguity for the
@@ -717,7 +719,7 @@ fn failure_for(
 
 // ─── Key-pair generation ───────────────────────────────────────────────────
 
-/// Generates an X25519 key pair and writes both files to `output_dir`.
+/// Generates a key pair of `key_type` and writes both files to `output_dir`.
 /// Returns `(private_key_path, public_key_path, recipient_string,
 /// fingerprint)`. The recipient string and the fingerprint are both
 /// derived from the key material this call generated, never from a
@@ -748,6 +750,7 @@ fn failure_for(
 /// (`crypto::kdf::check_passphrase_len`) before Argon2id runs.
 pub(crate) fn generate_key_pair(
     passphrase: crate::passphrase::Passphrase,
+    key_type: crate::KeyType,
     kdf_params: &crate::crypto::kdf::KdfParams,
     kdf_limit: Option<&crate::crypto::kdf::KdfLimit>,
     output_dir: &Path,
@@ -755,6 +758,7 @@ pub(crate) fn generate_key_pair(
 ) -> Result<(PathBuf, PathBuf, String, String), CryptoError> {
     generate_key_pair_with_seams(
         passphrase,
+        key_type,
         kdf_params,
         kdf_limit,
         output_dir,
@@ -770,8 +774,12 @@ pub(crate) fn generate_key_pair(
 /// no-ops; tests substitute the output directory in the first, and in the
 /// second replace, move, or hide what the returned paths lead to. Each hook
 /// receives the private and the public path of its interval, in that order.
+// The two hooks are what push the count over the lint's limit; production
+// reaches this only through `generate_key_pair`, which has six.
+#[allow(clippy::too_many_arguments)]
 fn generate_key_pair_with_seams(
     passphrase: crate::passphrase::Passphrase,
+    key_type: crate::KeyType,
     kdf_params: &crate::crypto::kdf::KdfParams,
     kdf_limit: Option<&crate::crypto::kdf::KdfLimit>,
     output_dir: &Path,
@@ -784,7 +792,7 @@ fn generate_key_pair_with_seams(
     use crate::fs::atomic;
     use crate::key::private::seal_private_key;
     use crate::key::public::{encode_recipient_string, fingerprint_hex};
-    use crate::recipient::native::x25519;
+    use crate::recipient::native;
 
     // Writer caps mirror reader defaults via the same structural +
     // resource KDF validation the reader uses, so the sealed
@@ -805,19 +813,23 @@ fn generate_key_pair_with_seams(
 
     on_event(&ProgressEvent::GeneratingKeyPair);
 
-    // Generate the X25519 keypair via the recipient module. The secret
-    // material is returned in `Zeroizing` so it's wiped from memory
-    // when this stack frame unwinds, regardless of whether the
-    // subsequent seal/write succeeds.
-    let (secret_material, public_material) = x25519::generate_keypair()?;
+    // Generate the keypair via the recipient module. The secret material
+    // is returned in `Zeroizing` so it's wiped from memory when this stack
+    // frame unwinds, regardless of whether the subsequent seal/write
+    // succeeds.
+    let native::GeneratedKeyPair {
+        secret: secret_material,
+        public: public_material,
+    } = native::generate_keypair(key_type)?;
+    let type_name = key_type.type_name();
 
     // Hand off all `private.key` byte-layout, AEAD, and AAD scope to
     // `key/private.rs` — the single source of truth.
     let private_key_bytes = seal_private_key(
-        secret_material.as_ref(),
-        x25519::TYPE_NAME,
+        &secret_material,
+        type_name,
         &public_material,
-        &[], // no ext_bytes for the X25519 case
+        &[], // no ext_bytes for the native key types
         &passphrase,
         kdf_params,
     )?;
@@ -831,13 +843,13 @@ fn generate_key_pair_with_seams(
     // Encode the canonical `fcr1…` recipient string via `key/public.rs`
     // (validates type-name grammar, computes the internal SHA3-256
     // checksum, emits BIP 173 lowercase Bech32).
-    let recipient_string = encode_recipient_string(x25519::TYPE_NAME, &public_material)?;
+    let recipient_string = encode_recipient_string(type_name, &public_material)?;
 
     // Computed from the in-memory key material the recipient string encodes,
     // so it matches `PublicKey::from_key_file(..).fingerprint()` without
     // reading the file back, and before either commit, so it cannot fail once
     // a key file is on disk.
-    let fingerprint = fingerprint_hex(x25519::TYPE_NAME, &public_material)?;
+    let fingerprint = fingerprint_hex(type_name, &public_material)?;
 
     // Retain the output directory before the first temporary exists. On Linux
     // and macOS both commits, their rollbacks, and their durability barriers
@@ -1316,12 +1328,17 @@ mod tests {
         // built from the same source text.
         let (private_key_path, public_key_path, _recipient, _fingerprint) = generate_key_pair(
             Passphrase::new(pass),
+            crate::KeyType::X25519,
             &crate::crypto::kdf::KdfParams::test_fast_default(),
             None,
             &dir,
             &|_| {},
         )?;
-        let pub_bytes = read_public_key(&public_key_path, KeyReadLimits::default())?.bytes;
+        let pub_bytes: [u8; 32] = read_public_key(&public_key_path, KeyReadLimits::default())?
+            .material
+            .as_bytes()
+            .try_into()
+            .map_err(|_| crate::error::internal_invariant!("generated key is not x25519"))?;
         Ok((pub_bytes, private_key_path, Passphrase::new(pass)))
     }
 
@@ -2385,7 +2402,15 @@ mod tests {
             time_cost: 1,
             lanes: 1,
         };
-        let err = generate_key_pair(pass, &weak, None, &keys_dir, &|_| {}).unwrap_err();
+        let err = generate_key_pair(
+            pass,
+            crate::KeyType::X25519,
+            &weak,
+            None,
+            &keys_dir,
+            &|_| {},
+        )
+        .unwrap_err();
         match err {
             CryptoError::KdfBelowWriteFloor { .. } => {}
             other => panic!("expected KdfBelowWriteFloor, got {other:?}"),
@@ -2415,6 +2440,7 @@ mod tests {
 
             let err = generate_key_pair_with_seams(
                 Passphrase::new("passphrase"),
+                crate::KeyType::X25519,
                 &kdf_params,
                 None,
                 &output_dir,
@@ -2476,6 +2502,7 @@ mod tests {
 
         let outcome = generate_key_pair_with_seams(
             Passphrase::new("passphrase"),
+            crate::KeyType::X25519,
             &KdfParams::test_fast_default(),
             None,
             &output_dir,
@@ -2533,6 +2560,7 @@ mod tests {
 
         let err = generate_key_pair_with_seams(
             Passphrase::new("passphrase"),
+            crate::KeyType::X25519,
             &KdfParams::test_fast_default(),
             None,
             &output_dir,
@@ -2580,6 +2608,7 @@ mod tests {
 
         let err = generate_key_pair_with_seams(
             Passphrase::new("passphrase"),
+            crate::KeyType::X25519,
             &KdfParams::test_fast_default(),
             None,
             &output_dir,
@@ -2629,6 +2658,7 @@ mod tests {
 
         let err = generate_key_pair_with_seams(
             Passphrase::new("passphrase"),
+            crate::KeyType::X25519,
             &KdfParams::test_fast_default(),
             None,
             &output_dir,
@@ -3272,6 +3302,7 @@ mod tests {
 
         let err = generate_key_pair_with_seams(
             Passphrase::new("passphrase"),
+            crate::KeyType::X25519,
             &KdfParams::test_fast_default(),
             None,
             &output_dir,

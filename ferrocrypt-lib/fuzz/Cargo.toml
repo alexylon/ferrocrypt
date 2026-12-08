@@ -30,6 +30,11 @@ name = "fuzz_hybrid_decrypt"
 path = "fuzz_targets/fuzz_hybrid_decrypt.rs"
 doc = false
 
+[[bin]]
+name = "fuzz_postquantum_decrypt"
+path = "fuzz_targets/fuzz_postquantum_decrypt.rs"
+doc = false
+
 # ─── Parser-surface targets (cheap; high iteration rate) ────────────────
 
 [[bin]]

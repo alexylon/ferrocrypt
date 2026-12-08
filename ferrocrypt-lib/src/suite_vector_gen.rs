@@ -52,9 +52,9 @@ use crate::crypto::tlv::tlv_bytes;
 use crate::format::{HEADER_FIXED_SIZE, HEADER_LEN_MAX, HEADER_MAC_SIZE, PREFIX_SIZE};
 use crate::recipient::RecipientEntry;
 use crate::recipient::entry::{ENTRY_HEADER_SIZE, RECIPIENT_FLAG_CRITICAL};
-use crate::recipient::native::{argon2id, x25519};
+use crate::recipient::native::{argon2id, x25519, x25519_mlkem768};
 use crate::{
-    ArchiveLimits, CryptoError, Encryptor, KeyPairGenerator, PRIVATE_KEY_FILENAME,
+    ArchiveLimits, CryptoError, Encryptor, KeyPairGenerator, KeyType, PRIVATE_KEY_FILENAME,
     PUBLIC_KEY_FILENAME, PublicKey,
 };
 
@@ -324,12 +324,13 @@ fn build_rewritten_kdf_fcr(
     )
 }
 
-/// Generates one key pair with the fast test parameters into `keys/`,
-/// copying the files written as `public.key` and `private.key` to the
-/// per-recipient fixture names.
-fn generate_key_pair(keys: &Path, label: &str) {
+/// Generates one key pair of `key_type` with the fast test parameters into
+/// `keys/`, copying the files written as `public.key` and `private.key` to
+/// the per-recipient fixture names.
+fn generate_key_pair(keys: &Path, label: &str, key_type: KeyType) {
     let staging = tempfile::tempdir().expect("keygen staging dir");
     KeyPairGenerator::with_passphrase(suite_passphrase())
+        .key_type(key_type)
         .kdf_params(KdfParams::test_fast_default())
         .write(staging.path(), |_| {})
         .expect("generate suite key pair");
@@ -1245,7 +1246,7 @@ const SUITE_SEED: u64 = 0xFECC_0000_5EED_0001;
 /// a revision.
 /// Regeneration treats this constant as the source of truth and overwrites the
 /// committed file.
-const SUITE_VERSION: u32 = 15;
+const SUITE_VERSION: u32 = 16;
 
 /// Regenerates the committed suite corpus. Ignored in normal test runs;
 /// see the module docs for the invocation and the commit workflow.
@@ -1280,8 +1281,8 @@ fn regenerate_suite_vectors_inner() {
     fs::write(suite.join("SUITE-VERSION"), format!("{SUITE_VERSION}\n"))
         .expect("write SUITE-VERSION");
 
-    generate_key_pair(&keys, "a");
-    generate_key_pair(&keys, "b");
+    generate_key_pair(&keys, "a", KeyType::X25519);
+    generate_key_pair(&keys, "b", KeyType::X25519);
 
     let right = passphrase_credential(SUITE_PASSPHRASE);
     let wrong = passphrase_credential(WRONG_PASSPHRASE);
@@ -1839,7 +1840,278 @@ fn regenerate_suite_vectors_inner() {
     // fixture keeps its frozen bytes.
     rows.extend(write_fca_path_cases(&cases));
 
+    // Revision-16 cases draw RNG and follow the same append-only rule.
+    rows.extend(write_post_quantum_cases(&plaintext, &cases, &keys));
+
     write_manifest(&suite, &rows);
+}
+
+/// Wraps the suite `file_key` for the `x25519-mlkem768` recipient whose
+/// public key is committed at `keys/<key>` and returns the entry.
+fn x25519_mlkem768_entry(keys: &Path, key: &str, file_key: &FileKey) -> RecipientEntry {
+    let public = PublicKey::from_key_file(keys.join(key)).expect("resolve suite public key");
+    let crate::key::public::PublicKeyMaterial::X25519MlKem768(bytes) = public.material() else {
+        panic!("{key} is not an x25519-mlkem768 key");
+    };
+    let body = x25519_mlkem768::wrap(file_key, bytes).expect("wrap x25519-mlkem768 recipient");
+    RecipientEntry {
+        type_name: x25519_mlkem768::TYPE_NAME.to_string(),
+        recipient_flags: 0,
+        body: body.to_vec(),
+    }
+}
+
+/// Writes the `x25519-mlkem768` recipient cases (`FORMAT.md` §4.3) and the
+/// two post-quantum key pairs they use: valid single- and multi-recipient
+/// files, a wrong key of each type, a header-MAC failure, each body field
+/// tampered, the X25519 rules on the ciphertext, invalid length and flags,
+/// an illegal mix with `x25519`, and the key-file rules of §7 and §8.
+fn write_post_quantum_cases(plaintext: &Path, cases: &Path, keys: &Path) -> Vec<Case> {
+    use crate::crypto::aead::WRAP_NONCE_SIZE;
+    use x25519_mlkem768::{CIPHERTEXT_SIZE, PUBLIC_KEY_SIZE, TYPE_NAME};
+
+    const UNWRAP_FAILED: &str = "Decryption failed: no matching recipient or modified file";
+    const MALFORMED_ENTRY: &str = "Recipient entry is malformed";
+
+    generate_key_pair(keys, "pq-a", KeyType::X25519MlKem768);
+    generate_key_pair(keys, "pq-b", KeyType::X25519MlKem768);
+    let key_pq_a = private_key_credential("recipient-pq-a.private.key");
+    let key_pq_b = private_key_credential("recipient-pq-b.private.key");
+    let key_a = private_key_credential("recipient-a.private.key");
+    let unwrap_failed = format!("RecipientUnwrapFailed({TYPE_NAME})");
+    let public_key = |label: &str| {
+        PublicKey::from_key_file(keys.join(format!("recipient-{label}.public.key")))
+            .expect("read post-quantum public key")
+    };
+    let mut rows = Vec::new();
+
+    // ── Valid bases, written through the public API ────────────────────
+    Encryptor::with_public_key(public_key("pq-a"))
+        .save_as(cases.join("x25519-mlkem768-valid.fcr"))
+        .write(plaintext, cases, |_| {})
+        .expect("encrypt x25519-mlkem768 base");
+    Encryptor::with_public_keys([public_key("pq-a"), public_key("pq-b")])
+        .expect("two-recipient encryptor")
+        .save_as(cases.join("x25519-mlkem768-multi-valid.fcr"))
+        .write(plaintext, cases, |_| {})
+        .expect("encrypt two-recipient x25519-mlkem768 base");
+    rows.push(Case::ok("cases/x25519-mlkem768-valid.fcr", &key_pq_a));
+    rows.push(Case::ok("cases/x25519-mlkem768-multi-valid.fcr", &key_pq_a));
+    rows.push(Case::ok("cases/x25519-mlkem768-multi-valid.fcr", &key_pq_b));
+    rows.push(Case::err(
+        "cases/x25519-mlkem768-valid.fcr",
+        &key_pq_b,
+        &unwrap_failed,
+        UNWRAP_FAILED,
+    ));
+    // A key of the other type tries none of the file's entries.
+    rows.push(Case::err(
+        "cases/x25519-mlkem768-valid.fcr",
+        &key_a,
+        "RecipientUnwrapFailed(x25519)",
+        UNWRAP_FAILED,
+    ));
+
+    let nonce_tail = PREFIX_SIZE + HEADER_FIXED_SIZE - 1;
+    mutated_copy(
+        cases,
+        "x25519-mlkem768-multi-valid.fcr",
+        "header-mac-tampered-x25519-mlkem768.fcr",
+        |b| b[nonce_tail] ^= 0x01,
+    );
+    rows.push(Case::err(
+        "cases/header-mac-tampered-x25519-mlkem768.fcr",
+        &key_pq_a,
+        &format!("HeaderMacFailedAfterUnwrap({TYPE_NAME})"),
+        "Decryption failed: file header was modified or corrupted",
+    ));
+
+    // ── Each body field tampered: the unwrap fails ─────────────────────
+    let body = PREFIX_SIZE + HEADER_FIXED_SIZE + ENTRY_HEADER_SIZE + TYPE_NAME.len();
+    let ephemeral = body + CIPHERTEXT_SIZE - x25519::PUBLIC_KEY_SIZE;
+    let wrap_nonce = body + CIPHERTEXT_SIZE;
+    for (name, offset) in [
+        ("x25519-mlkem768-mlkem-ciphertext-tamper.fcr", body),
+        ("x25519-mlkem768-ephemeral-tamper.fcr", ephemeral),
+        ("x25519-mlkem768-wrap-nonce-tamper.fcr", wrap_nonce),
+        (
+            "x25519-mlkem768-wrappedkey-tamper.fcr",
+            wrap_nonce + WRAP_NONCE_SIZE,
+        ),
+    ] {
+        mutated_copy(cases, "x25519-mlkem768-valid.fcr", name, |b| {
+            b[offset] ^= 0x01
+        });
+        rows.push(Case::err(
+            &format!("cases/{name}"),
+            &key_pq_a,
+            &unwrap_failed,
+            UNWRAP_FAILED,
+        ));
+    }
+
+    // ── The X25519 rules on the ciphertext: file-fatal ─────────────────
+    // An all-zero or non-canonical value is refused before any credential
+    // is used; a small-order value passes that check and gives the
+    // prohibited all-zero shared secret during decapsulation.
+    let x25519_value = ephemeral..ephemeral + x25519::PUBLIC_KEY_SIZE;
+    mutated_copy(
+        cases,
+        "x25519-mlkem768-valid.fcr",
+        "x25519-mlkem768-zero-ephemeral.fcr",
+        |b| b[x25519_value.clone()].fill(0),
+    );
+    mutated_copy(
+        cases,
+        "x25519-mlkem768-valid.fcr",
+        "x25519-mlkem768-noncanonical-ephemeral.fcr",
+        |b| b[x25519_value.end - 1] |= 0x80,
+    );
+    mutated_copy(
+        cases,
+        "x25519-mlkem768-valid.fcr",
+        "x25519-mlkem768-small-order-ephemeral.fcr",
+        |b| b[x25519_value.clone()].copy_from_slice(&SMALL_ORDER_EPHEMERAL),
+    );
+    for (name, credential) in [
+        ("x25519-mlkem768-zero-ephemeral.fcr", "-"),
+        ("x25519-mlkem768-noncanonical-ephemeral.fcr", "-"),
+        (
+            "x25519-mlkem768-small-order-ephemeral.fcr",
+            key_pq_a.as_str(),
+        ),
+    ] {
+        rows.push(Case::err(
+            &format!("cases/{name}"),
+            credential,
+            "InvalidFormat(MalformedRecipientEntry)",
+            MALFORMED_ENTRY,
+        ));
+    }
+
+    // ── Framing and mixing, built with a valid header MAC ──────────────
+    {
+        let file_key = FileKey::generate().expect("suite file key");
+        let valid = x25519_mlkem768_entry(keys, "recipient-pq-a.public.key", &file_key);
+        let mut short = valid.clone();
+        short.body.pop();
+        let mut flagged = valid.clone();
+        flagged.recipient_flags = RECIPIENT_FLAG_CRITICAL;
+        let classic = x25519_entry(keys, "recipient-a.public.key", &file_key);
+        for (name, entries) in [
+            ("x25519-mlkem768-invalid-length.fcr", vec![short]),
+            ("x25519-mlkem768-invalid-flag.fcr", vec![flagged]),
+            ("recipient-mixed-x25519-mlkem768.fcr", vec![classic, valid]),
+        ] {
+            build_crafted_fcr(plaintext, cases, name, &file_key, &entries, b"")
+                .expect("build x25519-mlkem768 framing fixture");
+        }
+    }
+    for name in [
+        "x25519-mlkem768-invalid-length.fcr",
+        "x25519-mlkem768-invalid-flag.fcr",
+    ] {
+        rows.push(Case::err(
+            &format!("cases/{name}"),
+            "-",
+            "InvalidFormat(MalformedRecipientEntry)",
+            MALFORMED_ENTRY,
+        ));
+    }
+    rows.push(Case::err(
+        "cases/recipient-mixed-x25519-mlkem768.fcr",
+        "-",
+        &format!("IncompatibleRecipients({TYPE_NAME})"),
+        &CryptoError::IncompatibleRecipients {
+            type_name: TYPE_NAME.to_string(),
+            policy: crate::recipient::policy::NativeRecipientType::X25519MlKem768
+                .mixing_rule()
+                .diagnostic_policy(),
+        }
+        .to_string(),
+    ));
+
+    // ── Key files ──────────────────────────────────────────────────────
+    rows.push(Case::key_ok("keys/recipient-pq-a.public.key"));
+    rows.push(Case::key_ok("keys/recipient-pq-b.public.key"));
+    rows.push(Case::private_key_ok("keys/recipient-pq-a.private.key"));
+
+    // Material that breaks the §7 rules of the type, each with a valid
+    // internal checksum: an X25519 alias, an all-zero X25519 part, an
+    // ML-KEM-768 coefficient not below the modulus, and one byte short.
+    let valid = public_key("pq-a").material().as_bytes().to_vec();
+    let mut alias = valid.clone();
+    alias[PUBLIC_KEY_SIZE - 1] |= 0x80;
+    let mut zero_x25519 = valid.clone();
+    zero_x25519[PUBLIC_KEY_SIZE - x25519::PUBLIC_KEY_SIZE..].fill(0);
+    let mut coefficient = valid.clone();
+    coefficient[0] = 0xFF;
+    coefficient[1] |= 0x0F;
+    let short = &valid[..PUBLIC_KEY_SIZE - 1];
+    for (name, material) in [
+        ("public-key-x25519-mlkem768-x25519-alias.key", &alias[..]),
+        (
+            "public-key-x25519-mlkem768-x25519-zero.key",
+            &zero_x25519[..],
+        ),
+        (
+            "public-key-x25519-mlkem768-mlkem-coefficient.key",
+            &coefficient[..],
+        ),
+        ("public-key-x25519-mlkem768-wrong-length.key", short),
+    ] {
+        let encoded = crate::key::public::encode_recipient_string_unchecked(TYPE_NAME, material)
+            .expect("encode malformed recipient string");
+        fs::write(cases.join(name), format!("{encoded}\n")).expect("write public-key fixture");
+        rows.push(Case::key_err(
+            &format!("cases/{name}"),
+            "InvalidFormat(MalformedPublicKey)",
+            "Public key is malformed",
+        ));
+    }
+
+    // A private key sealed with recipient pq-a's seed and pq-b's public key.
+    // Its shape is valid, so only the §8 check after the unlock, that the
+    // seed yields the stored public key, can refuse it.
+    let opened = crate::recipient::native::open_key_file(
+        &keys.join("recipient-pq-a.private.key"),
+        &suite_passphrase(),
+        None,
+        crate::KeyReadLimits::default(),
+        &|_| {},
+    )
+    .expect("unlock recipient pq-a");
+    let crate::recipient::native::OpenedKeyFile::X25519MlKem768(opened) = opened else {
+        panic!("recipient pq-a is not an x25519-mlkem768 key");
+    };
+    let other_public = public_key("pq-b").material().as_bytes().to_vec();
+    let mismatched = crate::key::private::seal_private_key(
+        opened.secret.as_slice(),
+        TYPE_NAME,
+        &other_public,
+        &[],
+        &suite_passphrase(),
+        &KdfParams::test_fast_default(),
+    )
+    .expect("seal mismatched private key");
+    fs::write(
+        cases.join("privatekey-x25519-mlkem768-public-mismatch.private.key"),
+        mismatched,
+    )
+    .expect("write mismatched private key");
+    rows.push(Case::private_key_ok(
+        "cases/privatekey-x25519-mlkem768-public-mismatch.private.key",
+    ));
+    rows.push(Case::err(
+        "cases/x25519-mlkem768-valid.fcr",
+        &format!(
+            "private-key:cases/privatekey-x25519-mlkem768-public-mismatch.private.key,unlock={SUITE_PASSPHRASE}"
+        ),
+        "InvalidFormat(MalformedPrivateKey)",
+        "Private key is malformed",
+    ));
+
+    rows
 }
 
 /// Little-endian encoding of `2^255 - 19 + delta`, used to build the

@@ -59,6 +59,7 @@ pinned_types![
     ArchiveLimits,
     HeaderReadLimits,
     KeyReadLimits,
+    KeyType,
     MixingPolicy,
     IncompleteOutputPolicy,
 ];

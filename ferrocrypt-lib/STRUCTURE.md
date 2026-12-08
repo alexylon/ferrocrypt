@@ -36,6 +36,7 @@
    - [5.3 `recipient/policy.rs`](#53-recipientpolicyrs)
    - [5.4 `recipient/native/argon2id.rs`](#54-recipientnativeargon2idrs)
    - [5.5 `recipient/native/x25519.rs`](#55-recipientnativex25519rs)
+   - [5.6 `recipient/native/x25519_mlkem768.rs`](#56-recipientnativex25519_mlkem768rs)
 6. [`key/`](#6-key)
    - [6.1 `key/public.rs`](#61-keypublicrs)
    - [6.2 `key/private.rs`](#62-keyprivaters)
@@ -100,7 +101,7 @@ The core structural rules are:
    `protocol.rs` owns the high-level operation flow for both passphrase and public-key encryption.
 
 2. **Recipient schemes are first-class components.**
-   Passphrase Argon2id and X25519 public-key support are implemented as native recipient schemes under `recipient/native/`.
+   Passphrase Argon2id, X25519 public-key, and X-Wing (`x25519-mlkem768`) post-quantum public-key support are implemented as native recipient schemes under `recipient/native/`.
 
 3. **The encrypted file container is separate from cryptographic algorithms.**
    `container.rs` owns the `.fcr` container layout around the encrypted header, header MAC, and encrypted payload. It does not implement scheme-specific cryptography.
@@ -148,7 +149,8 @@ ferrocrypt-lib/src/
 │   └── native/
 │       ├── mod.rs
 │       ├── argon2id.rs
-│       └── x25519.rs
+│       ├── x25519.rs
+│       └── x25519_mlkem768.rs
 │
 ├── key/
 │   ├── mod.rs
@@ -664,7 +666,7 @@ Responsibilities:
 - defining the internal `NativeMixingRule` type and its named constructors (`exclusive`, `public_key_mixable`, `post_quantum`);
 - defining the public `MixingPolicy` diagnostic projection;
 - running the `FORMAT.md` §3.7 step 8 preflight before mixing: framing checks (flags, body length) over every entry, then per-type body content, lowest registry index reported first;
-- enforcing mixing rules before expensive operations (cardinality bit + compatibility-class equality, both before any KDF or private-key work);
+- enforcing mixing rules before expensive operations (cardinality bit + compatibility-class equality, both before any KDF or private-key work), on a reader's parsed entries (`enforce_recipient_mixing_policy`) and on the native types of a writer's recipient list (`enforce_native_mixing_policy`, called by `Encryptor::with_public_keys`) through one shared rule loop, so a writer refuses exactly the lists a reader refuses, with the same `IncompatibleRecipients` report;
 - mapping type names to supported native scheme metadata;
 - declaring each native type's `UnauthenticatedRecipientMode` via `NativeRecipientType::recipient_mode` so `classify_recipient_mode` is registry-driven (no hard-coded `argon2id` / `x25519` switches in the classifier);
 - classifying parsed headers as passphrase, public-key, unsupported, or mixed;
@@ -674,7 +676,7 @@ Rules:
 
 - `argon2id` is `NativeMixingRule::SingleEntry` (must appear alone; no compatibility class — cardinality is the only constraint).
 - `x25519` is `NativeMixingRule::Class { name: PUBLIC_KEY_CLASS }` (no cardinality constraint, mixes only with other entries declaring the same class).
-- Native PQ recipients (e.g. the upcoming `x25519-mlkem768`) declare `NativeMixingRule::Class { name: POST_QUANTUM_CLASS }` and project to `MixingPolicy::Custom { compatibility_class: "postquantum" }`.
+- `x25519-mlkem768` is `NativeMixingRule::Class { name: POST_QUANTUM_CLASS }` and projects to `MixingPolicy::Custom { compatibility_class: "postquantum" }`, so it mixes with itself but never with `x25519`.
 - Unknown non-critical recipients are ignored for class comparison but still count wherever the format says they count, including exclusive passphrase recipient checks.
 - Mixing rules are enforced before expensive KDF or private-key operations.
 - Native-scheme classification and mixing enforcement are kept together because every native scheme addition requires coordinated changes to both (`mixing_rule` + `recipient_mode` arms on `NativeRecipientType`).
@@ -724,12 +726,33 @@ It contains:
 - file-key seal/open logic;
 - X25519 key-pair generation logic;
 - public-key recipient conversion for X25519;
-- private-key unlock glue for X25519 (`open_x25519_private_key`), which threads `&dyn Fn(&ProgressEvent)` into `key::private::open_private_key` so the `UnlockingPrivateKey` event fires at the actual Argon2id boundary, not at this wrapper;
+- the X25519 checks on an unlocked `private.key` (`check_opened_private_key`): its type, the lengths of both halves, and that the scalar yields the stored public key (`FORMAT.md` §8);
 - `RecipientScheme` implementation (ignores the progress callback — X25519 wrap is sub-millisecond);
-- `DecryptionCredential` implementation (ignores the progress callback — X25519 unwrap is sub-millisecond, and the expensive `private.key` Argon2id ran before the slot loop in `open_x25519_private_key`);
+- `DecryptionCredential` implementation (ignores the progress callback — X25519 unwrap is sub-millisecond, and the expensive `private.key` Argon2id ran before the slot loop, in `recipient::native::open_key_file`);
 - tests and vectors for the native X25519 scheme.
 
 It does not own the generic `private.key` binary layout. Generic private-key file structure belongs to `key/private.rs`.
+
+`recipient/native/mod.rs` dispatches on `KeyType`, the registry of key types both key-file readers share: key-pair generation (`generate_keypair`), the `private.key` unlock (`open_key_file`, which reads and unlocks the file and hands the result to the matching type's `check_opened_private_key`), and the structural validator (`validate_private_key_shape`, which takes the public-key and wrapped-secret sizes from the type the file names). A key type added there reaches key generation, both `private.key` readers, and the `public.key` reader together, so no release can accept a public key it cannot decrypt with.
+
+### 5.6 `recipient/native/x25519_mlkem768.rs`
+
+`recipient/native/x25519_mlkem768.rs` owns the native X-Wing hybrid post-quantum public-key scheme (`FORMAT.md` §2.5, §4.3), built on the RustCrypto `x-wing` crate.
+
+It contains:
+
+- `x25519-mlkem768` recipient body layout (`xwing_ciphertext || wrap_nonce || wrapped_file_key`, 1,192 bytes);
+- the public-key rules (`is_valid_public_key`): the FIPS 203 check on the ML-KEM-768 half and the `FORMAT.md` §2.4 rules on the X25519 half, which every public-key ingress, the recipient-string encoder, and the fingerprint helpers apply;
+- the body preflight (`validate_body_preflight`): an all-zero or non-canonical X25519 value at the end of the ciphertext rejects at `FORMAT.md` §3.7 step 8 and again inside `unwrap`;
+- encapsulation with 64 bytes of randomness this module draws (`crypto::keys::random_secret`), after refusing a recipient key whose X25519 half gives an all-zero shared secret with that randomness, which X-Wing itself does not refuse;
+- decapsulation that refuses an all-zero X25519 shared secret (file-fatal `InvalidFormat(MalformedRecipientEntry)`, as for `x25519`);
+- wrap-key derivation and file-key seal/open logic;
+- key-pair generation from a 32-byte seed, and the public key a seed yields;
+- the checks on an unlocked `private.key` (`check_opened_private_key`), including that the seed yields the stored public key;
+- `RecipientScheme` and `DecryptionCredential` implementations (both ignore the progress callback: one encapsulation or decapsulation is sub-millisecond);
+- tests, including the draft-06 X-Wing known-answer vector.
+
+It does not own the generic `private.key` binary layout or the mixing rules, which stay in `key/private.rs` and `recipient/policy.rs`.
 
 ---
 
@@ -789,7 +812,7 @@ It contains:
 - the private-key wire-version constants (`PRIVATE_KEY_VERSION` derived from `WRITER_KEYPAIR_SUITE`; `PRIVATE_KEY_V1_VERSION` derived from `KeypairSuite::V1`) and the private-flavoured wire-version-to-suite translation, which is now a thin `map_err` wrapper over the centralised `keypair_suite_from_private_key_version` in `format.rs` — this layer picks the private-key error variants (`MalformedPrivateKey`, `OlderKey`, `NewerKey`) and routes the suite through the shared support gate in `format.rs` (`FORMAT.md` §8);
 - cleartext private-key header parsing, and the start both private-key readers share (`PrivateKeyHeader::from_file_bytes`): the `public.key` check of `FORMAT.md` §8, by the `fcr1` prefix alone and before any other check, then the size of the fixed header and its parse;
 - the `private.key` signature check (`has_private_key_signature`): magic and kind, whatever the version byte, which the `public.key` reader uses to report `WrongKeyFileType`;
-- the file-length check both `private.key` readers make (`check_total_file_size`), so the unlock in `open_private_key` and the structural validator `recipient/native/x25519.rs::validate_private_key_shape` both refuse a file of the wrong length before either reads the type name; the unlock applies its local caps first, which the validator does not apply;
+- the file-length check both `private.key` readers make (`check_total_file_size`), so the unlock in `open_private_key` and the structural validator `recipient/native/mod.rs::validate_private_key_shape` both refuse a file of the wrong length before either reads the type name; the unlock applies its local caps first, which the validator does not apply;
 - passphrase-wrapped secret encryption;
 - passphrase-wrapped secret decryption;
 - writer-side and reader-side `ext_bytes` TLV validation. `seal_private_key` runs `validate_private_key_ext_tlv` on `ext_bytes` after the structural length cap and before AEAD work, so a sealed `private.key` is one the matching reader will accept. `open_private_key` runs the same check after `open_with_aad` succeeds, so the validator always operates on authenticated bytes. Recipient-specific adapters (e.g. `recipient/native/x25519`) no longer re-validate;
@@ -797,7 +820,7 @@ It contains:
 - construction and loading support for `PrivateKey`, which binds its unlock passphrase at construction;
 - emission of `ProgressEvent::UnlockingPrivateKey` at the actual Argon2id call boundary inside `open_private_key` (after structural header parsing, the caller's `KdfLimit` resource-cap check, the wrapped-secret-length cap, the total-length check, and type-name grammar validation have all passed). A structurally malformed key file or one that exceeds either cap is rejected with no event emitted. `seal_private_key` is silent: keygen owns its own outer `GeneratingKeyPair` event.
 
-It does not contain X25519-specific recipient policy. The X25519 recipient module verifies that decrypted secret material corresponds to X25519 public material.
+It does not contain recipient-specific policy. Each native recipient module verifies that decrypted secret material corresponds to its public material.
 
 ### 6.3 `key/files.rs`
 
@@ -808,7 +831,7 @@ It contains:
 - default filenames `public.key` and `private.key`;
 - the read both private-key readers start with (`read_private_key_bytes`): the staged read, with the wrapped secret clamped at the caller's cap.
 
-Key-file reads go through `fs/paths.rs::read_file_capped` (`public.key`, called by `key/public.rs`) and `fs/paths.rs::read_file_staged` (`private.key`, called by `key/files.rs::read_private_key_bytes`). Both private-key readers, the unlock in `recipient/native/x25519.rs` and `api::validate_private_key_file`, start with `read_private_key_bytes` and then parse from `key/private.rs::PrivateKeyHeader::from_file_bytes`, which refuses a `public.key`. Write staging for generated key files is owned by `protocol.rs` key generation through the atomic-output helpers in `fs/atomic.rs`; nothing duplicates that behavior.
+Key-file reads go through `fs/paths.rs::read_file_capped` (`public.key`, called by `key/public.rs`) and `fs/paths.rs::read_file_staged` (`private.key`, called by `key/files.rs::read_private_key_bytes`). Both private-key readers, the unlock in `recipient/native/mod.rs` and `api::validate_private_key_file`, start with `read_private_key_bytes` and then parse from `key/private.rs::PrivateKeyHeader::from_file_bytes`, which refuses a `public.key`. Write staging for generated key files is owned by `protocol.rs` key generation through the atomic-output helpers in `fs/atomic.rs`; nothing duplicates that behavior.
 
 ---
 
@@ -1230,13 +1253,13 @@ Rules:
 - `with_passphrase` creates exactly one `argon2id` recipient.
 - `with_public_key` is a convenience wrapper around `with_public_keys` for one public recipient.
 - `with_public_keys` supports the multi-recipient file format directly. It consumes the supplied iterator only up to one item past `HeaderReadLimits::RECIPIENT_COUNT_STRUCTURAL_MAX` and rejects there with `RecipientCountCapExceeded`, because no configuration can raise that ceiling and a longer list could never produce a writable file. The caller-configurable recipient-count cap is a separate check at `write`, since `header_read_limits` can still change it after construction.
-- Recipient mixing is enforced in `protocol::encrypt`, before any filesystem, archive, or KDF work. `with_public_keys` adds no check of its own, because every `PublicKey` this build can hold is an X25519 recipient (`PublicKeyMixable`) and one call therefore cannot mix policies; the constructor gains a check when a `PublicKey` variant with a different policy exists.
+- Recipient mixing is enforced at construction: `with_public_keys` applies the reader's mixing rules to the keys' types (`recipient::policy::enforce_native_mixing_policy`), so an `x25519` key beside an `x25519-mlkem768` key rejects with the `IncompatibleRecipients` report a reader of such a file gives. `write` then builds the recipients of the list's one `KeyType`, and `protocol::encrypt`, which takes one scheme's recipients, re-checks the cardinality rule as a backstop.
 - Empty recipient lists reject immediately, at construction.
 - The API remains path-based because FerroCrypt security guarantees depend on archive preflight, streaming encryption, staging, and atomic finalization.
 - **Writer caps mirror reader defaults.** A default-configured `Encryptor` produces `.fcr` files a default-configured `Decryptor` can read. The authoritative gates live in `protocol::encrypt` / `protocol::generate_key_pair`, so no in-crate caller can skip them; `Encryptor::write` / `KeyPairGenerator::write` run the same checks earlier so a misconfiguration fails before recipient key files are read (single source of truth per rule — see "Centralized cap enforcement" below):
   - `protocol::preflight_header_write_limits` checks all four axes of `HeaderReadLimits` against the exact header the writer will emit: `recipient_count`, per-entry `body_len` (canonical native value from `NativeRecipientType::body_len()`), the computed `header_len` — including the extension region, which the caller passes as the bytes themselves (`protocol::WRITE_EXT_BYTES`, empty today) so the checked length cannot drift from what `build_encrypted_header` seals — and the aggregate header-MAC work those imply. Tightening any axis below the writer's natural output rejects with the corresponding typed `*CapExceeded` variant. `protocol::encrypt` re-enforces the header-length and header-MAC-work caps against the assembled header bytes after the build, as the drift backstop.
   - For the passphrase path, `KdfParams::validate_for_write` (reached through `RecipientScheme::validate_for_write` in `protocol::encrypt`, and directly in `protocol::generate_key_pair`) runs the same `validate_structural` the reader runs (`lanes`, `time_cost`, `mem_cost` against the absolute bounds + the Argon2 `mem_cost ≥ ARGON2_MIN_MEM_COST_PER_LANE × lanes` floor), then the production memory floor `enforce_write_floor` (`mem_cost ≥ MIN_WRITE_MEM_COST`, 19 MiB), and finally `enforce_limit` against `KdfLimit`, which checks memory, time cost, lanes, and then the combined `mem_cost * time_cost` work. Above-structural params reject with `InvalidKdfParams::*`; below-floor `mem_cost` rejects with `KdfBelowWriteFloor`; above-resource-cap reject with `KdfResourceCapExceeded` / `KdfTimeCostCapExceeded` / `KdfLanesCapExceeded` / `KdfWorkCapExceeded`. Work is checked last so a header that also breaks a single dimension keeps reporting that dimension. The floor is hard and writer-only: the reader path never applies it, so a file written before the floor existed still decrypts.
-  - The X25519 path never runs Argon2id during encrypt, so `kdf_limit` has no effect on `with_public_key` / `with_public_keys` flows.
+  - The public-key paths never run Argon2id during encrypt, so `kdf_limit` has no effect on `with_public_key` / `with_public_keys` flows.
   - To go above any default, the caller raises both sides explicitly: `Encryptor::header_read_limits` / `Encryptor::kdf_limit` / `KeyPairGenerator::kdf_limit` on the writer; `Decryptor::open_with_limits` plus `*::header_read_limits` / `*::kdf_limit` on the reader.
   - All checks fire after `validate_passphrase` and before any filesystem syscall or Argon2id work, so misconfiguration surfaces fast.
 
@@ -1255,7 +1278,7 @@ Every per-cap `if value > cap { return Err(...) }` lives in **one** method on th
 | Argon2id `mem_cost` (resource cap, on top of structural) | `KdfLimit::MEM_COST_KIB_DEFAULT` (= `KdfParams::DEFAULT_MEM_COST`) / `KdfLimit::default()` | `KdfParams::enforce_limit` | `KdfParams::from_bytes` (calls `enforce_limit` after structural parse) | `KdfParams::validate_for_write` (calls `enforce_limit` after `validate_structural`) |
 | Argon2id write floor (`mem_cost ≥ MIN_WRITE_MEM_COST`, 19 MiB; hard writer-only security policy) | `KdfParams::MIN_WRITE_MEM_COST` | `KdfParams::enforce_write_floor` | — (read path accepts below-floor files so existing data decrypts) | `KdfParams::validate_for_write` (calls `enforce_write_floor` on every write; from `protocol::encrypt` / `protocol::generate_key_pair`, run early by `Encryptor::write` / `KeyPairGenerator::write`) |
 | Recipient-string length (resource cap) | `KeyReadLimits::RECIPIENT_STRING_CHARS_DEFAULT` (= `key::public::RECIPIENT_STRING_LEN_LOCAL_CAP_DEFAULT`) | inline check in `key::public::decode_recipient_string` (the only site that sees the string) | `decode_recipient_string`, reached from `PublicKey::from_key_file` / `from_recipient_string` and their `*_with_limits` variants | — (writers emit a canonical string whose length follows from the key material) |
-| `private.key` `wrapped_secret_len` (resource cap) | `KeyReadLimits::PRIVATE_KEY_WRAPPED_SECRET_LEN_DEFAULT` (= `key::private::PRIVATE_KEY_WRAPPED_SECRET_LOCAL_CAP_DEFAULT`) | inline check in `key::private::open_private_key` against the caller-supplied cap | `open_private_key`, reached from `open_x25519_private_key` with `PrivateKeyDecryptor::key_read_limits` | `key::private::seal_private_key_inner` (mirrors the default so a sealed file always opens under the default configuration) |
+| `private.key` `wrapped_secret_len` (resource cap) | `KeyReadLimits::PRIVATE_KEY_WRAPPED_SECRET_LEN_DEFAULT` (= `key::private::PRIVATE_KEY_WRAPPED_SECRET_LOCAL_CAP_DEFAULT`) | inline check in `key::private::open_private_key` against the caller-supplied cap | `open_private_key`, reached from `recipient::native::open_key_file` with `PrivateKeyDecryptor::key_read_limits` | `key::private::seal_private_key_inner` (mirrors the default so a sealed file always opens under the default configuration) |
 | Archive `max_entry_count`, `max_total_plaintext_bytes`, `max_path_depth` | `archive::limits::ArchiveLimits` defaults | `archive::limits::enforce_per_entry_caps`, `archive::limits::enforce_total_bytes_cap` | `archive::decode::extract_entries` (unified) | `archive::encode::archive` (iterative walker) |
 
 Adding a new cap or wire-format rule = add the field/constant on the source-of-truth type, add one method (`enforce_*` for caps, `validate_*` for grouped structural rules), call it from both reader and writer sites. The compiler can't let you forget either side because the call sites are by name.
@@ -1334,8 +1357,8 @@ Preferred public concepts are `Passphrase` and `Recipient`. Internals are not or
 - `from_key_file` and `from_key_file_with_limits`;
 - `from_recipient_string` and `from_recipient_string_with_limits`, plus the equivalent `FromStr` impl;
 - `from_x25519_bytes` where supported;
-- `fingerprint`;
-- canonical `to_recipient_string()` output, and `to_x25519_bytes()` for the raw key material.
+- `fingerprint` and `key_type`;
+- canonical `to_recipient_string()` output, and `to_x25519_bytes()` for the raw key material of an X25519 key.
 
 Each `*_with_limits` constructor takes a `KeyReadLimits` in place of the defaults; the recipient-string length cap is the one it changes.
 
@@ -1344,11 +1367,11 @@ Every constructor resolves its source to suite-plus-key-material immediately and
 `PrivateKey` supports:
 
 - `from_key_file(path, Passphrase)`, which binds the passphrase that unlocks the file;
-- `into_public_key(on_event)` and `into_public_key_with_limits(kdf_limit, key_read_limits, on_event)`, which unlock the file and return the matching `PublicKey`. Both are implemented in `api.rs`, not beside the type: `key/private.rs` sits below `recipient/native/x25519.rs` in the §11 graph, so reaching the X25519 reader from there would make the two modules mutually dependent;
+- `into_public_key(on_event)` and `into_public_key_with_limits(kdf_limit, key_read_limits, on_event)`, which unlock the file and return the matching `PublicKey`. Both are implemented in `api.rs`, not beside the type: `key/private.rs` sits below `recipient/native` in the §11 graph, so reaching the key-type readers from there would make the modules mutually dependent;
 - validated private-key loading;
 - typed dispatch to its native recipient scheme after passphrase unlock.
 
-Because it holds the passphrase, `PrivateKey` is not `Clone`; build one value per decrypt. `into_public_key` consumes the value for the same reason `decrypt` does: the unlock is the passphrase's only use, and the passphrase is dropped as soon as it is over. It returns the file's own authenticated `public_material` rather than re-deriving it, so a caller that wants only the public half does not copy the secret again; `FORMAT.md` §8 has already made the reader reject a `private.key` whose stored public material is not `X25519(secret_material, basepoint)`, which is what makes the stored bytes evidence about the pair. Both unlock routes check the passphrase length before touching the key file, so the same passphrase reports the same error whichever one is called.
+Because it holds the passphrase, `PrivateKey` is not `Clone`; build one value per decrypt. `into_public_key` consumes the value for the same reason `decrypt` does: the unlock is the passphrase's only use, and the passphrase is dropped as soon as it is over. It returns the file's own authenticated `public_material` rather than re-deriving it, so a caller that wants only the public half does not copy the secret again; `FORMAT.md` §8 has already made the reader reject a `private.key` whose stored public material is not the public key its secret yields, which is what makes the stored bytes evidence about the pair. Both unlock routes check the passphrase length before touching the key file, so the same passphrase reports the same error whichever one is called.
 
 ### 9.4 Key generation
 
@@ -1364,6 +1387,8 @@ pub struct KeyPairGenerator { /* opaque */ }
 impl KeyPairGenerator {
     pub fn with_passphrase(passphrase: Passphrase) -> Self;
 
+    pub fn key_type(self, key_type: KeyType) -> Self;
+
     pub fn kdf_params(self, params: KdfParams) -> Self;
 
     pub fn kdf_limit(self, limit: KdfLimit) -> Self;
@@ -1378,7 +1403,7 @@ impl KeyPairGenerator {
 
 Ownership split:
 
-- X25519 key generation lives in `recipient/native/x25519.rs`.
+- Key generation for each `KeyType` lives in its recipient module (`recipient/native/x25519.rs`, `recipient/native/x25519_mlkem768.rs`), dispatched by `recipient/native/mod.rs::generate_keypair`; `KeyType::X25519` is the default.
 - Key serialization lives in `key/`.
 - Key-file staging lives in `protocol.rs` key generation and uses the atomic-output helpers in `fs/`. Both files are staged and synced before either is committed. `private.key` is committed first, and the output directory is flushed after each commit — on Linux and macOS through the retained `fs/atomic.rs::OutputDir` handle (`OutputDir::flush_durable`, which reopens `.` through the handle because cap-std may hold it as `O_PATH`), elsewhere through the path-based `fs/atomic.rs::sync_dir_durable`. A failed final directory flush removes `public.key` but keeps `private.key`, because removing both without a working directory flush could leave only `public.key` behind after power loss. Every one of those removals goes through the same `OutputDir` handle opened before the first commit, so an output directory renamed or replaced between the two commits can neither turn a rollback into the deletion of an unrelated key file of the same name nor (on Linux and macOS) leave the durability barrier flushing a directory the entries were never committed to. Filesystems that cannot flush directories retain protection against process interruption but cannot provide the same power-loss guarantee.
 
@@ -1482,6 +1507,8 @@ Each security-sensitive concern has exactly one owner.
 | Mixing policy and native-scheme classification | `recipient/policy.rs` |
 | Argon2id recipient body semantics | `recipient/native/argon2id.rs` |
 | X25519 recipient body semantics | `recipient/native/x25519.rs` |
+| X-Wing recipient body semantics | `recipient/native/x25519_mlkem768.rs` |
+| Key-type dispatch (generation, `private.key` unlock and validation) | `recipient/native/mod.rs` |
 | Public recipient string format | `key/public.rs` |
 | Private key binary format | `key/private.rs` |
 | Key-file filesystem helpers | `key/files.rs` |
@@ -1514,10 +1541,11 @@ api.rs
 protocol.rs
   ├── container.rs → format.rs + archive/*
   ├── recipient/* → crypto/*
-  │   └── recipient/native/x25519.rs → key/*
+  │   └── recipient/native/* → key/*
   ├── key/* → crypto/* + format.rs + recipient/name.rs + fs/*
+  │   ├── key/mod.rs → recipient/policy.rs + recipient/native/{x25519,x25519_mlkem768}.rs
   │   ├── key/files.rs → key/private.rs
-  │   └── key/public.rs → key/private.rs + recipient/native/x25519.rs
+  │   └── key/public.rs → key/private.rs + recipient/native/{x25519,x25519_mlkem768}.rs
   ├── archive/*
   └── fs/*
 ```
@@ -1553,7 +1581,8 @@ Decryption must preserve this order:
    flag bits.
 5. Reject unknown critical recipients, then native entries with nonzero flags
    or a wrong body length, then failing recipient-specific body checks
-   (`argon2id` KDF parameters, `x25519` ephemeral keys), then illegal mixing.
+   (`argon2id` KDF parameters, `x25519` ephemeral keys, the X25519 part of
+   `x25519-mlkem768` ciphertexts), then illegal mixing.
    Each pass covers the whole recipient list before the next one starts.
 6. Apply the aggregate header-MAC bound on the supported recipient count
    multiplied by the header size. The KDF caps apply later, right before each
@@ -1621,7 +1650,7 @@ The following invariants define the long-term structure of the library:
 - Headers are authenticated before authenticated metadata is interpreted.
 - Plaintext is not released before the relevant authentication checks succeed.
 - Recipients are typed entries in one protocol, not separate protocol modes.
-- Passphrase and X25519 support are native recipient schemes.
+- Passphrase, X25519, and X-Wing support are native recipient schemes.
 - Unknown non-critical recipient entries remain opaque authenticated data.
 - Strong Rust newtypes protect file keys, payload keys, and header keys from misuse.
 - Archive path validation is isolated and heavily tested.

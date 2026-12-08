@@ -32,7 +32,7 @@ pub const MIN_WRITE_MEM_COST: u32 = KdfParams::MIN_WRITE_MEM_COST;
 pub use crate::crypto::tlv::validate_tlv;
 pub use crate::fs::paths::INCOMPLETE_SUFFIX;
 pub use crate::key::public::RECIPIENT_STRING_LEN_LOCAL_CAP_DEFAULT;
-pub use crate::recipient::native::x25519::validate_private_key_shape;
+pub use crate::recipient::native::validate_private_key_shape;
 
 /// Exercises generic `private.key` parsing and unlocking with a fixed
 /// passphrase and a 64 KiB Argon2id memory cap. Unlike structural validation

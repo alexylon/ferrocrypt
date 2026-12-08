@@ -23,7 +23,7 @@ use ferrocrypt::fuzz_exports::{
 };
 use ferrocrypt::{
     ArchiveLimits, CryptoError, Decryptor, Encryptor, FormatDefect, KdfLimit, KdfParams,
-    KeyPairGenerator, Passphrase, PrivateKey, PublicKey,
+    KeyPairGenerator, KeyType, Passphrase, PrivateKey, PublicKey,
 };
 
 /// FCA fixed-header layout fact needed to splice an `archive_ext`
@@ -64,7 +64,7 @@ fn fuzz_kdf_params() -> KdfParams {
 }
 
 /// The reader budget every decrypt seed is validated under. Kept in
-/// lockstep with `harness_kdf_limit` in both decrypt targets, so a seed
+/// lockstep with `harness_kdf_limit` in every decrypt target, so a seed
 /// that validates here is exactly one the fuzzers accept.
 fn fuzz_kdf_limit() -> KdfLimit {
     KdfLimit::new(MIN_WRITE_MEM_COST).max_work(u64::from(MIN_WRITE_MEM_COST))
@@ -76,11 +76,12 @@ fn main() {
     write_stream_seeds(&fuzz_root);
     write_public_key_seeds(&fuzz_root);
     write_symmetric_decrypt_seeds(&fuzz_root);
-    write_hybrid_decrypt_seeds(&fuzz_root);
+    write_public_key_decrypt_seeds(&fuzz_root, &HYBRID_FIXTURE);
+    write_public_key_decrypt_seeds(&fuzz_root, &POSTQUANTUM_FIXTURE);
     println!("seeds regenerated and validated");
 }
 
-/// The plaintexts both decrypt targets are seeded with: an empty file,
+/// The plaintexts every decrypt target is seeded with: an empty file,
 /// a short one, and one crossing the 64 KiB payload chunk boundary so
 /// the multi-chunk path is reachable from the first iteration.
 fn decrypt_seed_inputs() -> [(&'static str, Vec<u8>); 3] {
@@ -164,18 +165,40 @@ fn write_symmetric_decrypt_seeds(fuzz_root: &Path) {
     }
 }
 
-/// The committed fixture key pair the hybrid harness decrypts with.
+/// A public-key decrypt target and the committed key pair it decrypts with.
+struct KeyFixture {
+    /// Directory under `fixtures/` holding the key pair.
+    dir: &'static str,
+    /// The fuzz target whose seeds are encrypted to the key pair.
+    target: &'static str,
+    key_type: KeyType,
+}
+
+const HYBRID_FIXTURE: KeyFixture = KeyFixture {
+    dir: "hybrid",
+    target: "fuzz_hybrid_decrypt",
+    key_type: KeyType::X25519,
+};
+
+const POSTQUANTUM_FIXTURE: KeyFixture = KeyFixture {
+    dir: "postquantum",
+    target: "fuzz_postquantum_decrypt",
+    key_type: KeyType::X25519MlKem768,
+};
+
+/// The committed fixture key pair a public-key decrypt harness decrypts
+/// with.
 ///
 /// It is committed rather than generated per run because a seed can only
 /// reach the payload region if the harness holds the matching private
 /// key: a harness generating its own key can never be handed a valid
 /// input. Key generation is not deterministic, so this is a stable
 /// artifact like the frozen format fixtures. To replace it, remove both
-/// `fixtures/hybrid/` and `seeds/fuzz_hybrid_decrypt/` before rerunning.
-/// Replacing only the key pair leaves existing seeds encrypted to the old
-/// key, so validation fails.
-fn fixture_key_pair(fuzz_root: &Path) -> (PathBuf, PathBuf) {
-    let dir = fuzz_root.join("fixtures").join("hybrid");
+/// `fixtures/<dir>/` and `seeds/<target>/` before rerunning. Replacing
+/// only the key pair leaves existing seeds encrypted to the old key, so
+/// validation fails.
+fn fixture_key_pair(fuzz_root: &Path, fixture: &KeyFixture) -> (PathBuf, PathBuf) {
+    let dir = fuzz_root.join("fixtures").join(fixture.dir);
     let private = dir.join("private.key");
     let public = dir.join("public.key");
     if !private.exists() || !public.exists() {
@@ -183,21 +206,24 @@ fn fixture_key_pair(fuzz_root: &Path) -> (PathBuf, PathBuf) {
         let _ = fs::remove_file(&private);
         let _ = fs::remove_file(&public);
         KeyPairGenerator::with_passphrase(Passphrase::new(FUZZ_KEY_PASSPHRASE))
+            .key_type(fixture.key_type)
             .kdf_params(fuzz_kdf_params())
             .write(&dir, |_| {})
             .expect("generate the fixture key pair");
         println!(
-            "  minted a new hybrid fixture key pair in {}",
+            "  minted a new {} fixture key pair in {}",
+            fixture.dir,
             dir.display()
         );
     }
     (private, public)
 }
 
-/// Encrypted-file seeds for the public-key decrypt target, written to
-/// the committed fixture recipient and validated with its private key.
-fn write_hybrid_decrypt_seeds(fuzz_root: &Path) {
-    let (private_key_path, public_key_path) = fixture_key_pair(fuzz_root);
+/// Encrypted-file seeds for a public-key decrypt target, written to its
+/// committed fixture recipient and validated with its private key.
+fn write_public_key_decrypt_seeds(fuzz_root: &Path, fixture: &KeyFixture) {
+    let (private_key_path, public_key_path) = fixture_key_pair(fuzz_root, fixture);
+    let target = fixture.target;
 
     for (name, plaintext) in decrypt_seed_inputs() {
         let staging = tempfile::tempdir().expect("staging tempdir");
@@ -206,7 +232,7 @@ fn write_hybrid_decrypt_seeds(fuzz_root: &Path) {
         let out_dir = staging.path().join("out");
         fs::create_dir_all(&out_dir).unwrap();
 
-        let bytes = committed_seed(fuzz_root, "fuzz_hybrid_decrypt", name, || {
+        let bytes = committed_seed(fuzz_root, target, name, || {
             let written = Encryptor::with_public_key(
                 PublicKey::from_key_file(&public_key_path).expect("read the fixture public key"),
             )
@@ -236,7 +262,7 @@ fn write_hybrid_decrypt_seeds(fuzz_root: &Path) {
             .output_path;
         assert_eq!(fs::read(&restored).unwrap(), plaintext, "seed {name}");
 
-        persist(fuzz_root, "fuzz_hybrid_decrypt", name, &bytes);
+        persist(fuzz_root, target, name, &bytes);
     }
 }
 
@@ -345,10 +371,12 @@ fn write_stream_seeds(fuzz_root: &Path) {
     );
 }
 
-/// Seeds the accepted `public.key` form written by key generation and
-/// the `private.key` signature rejected as `WrongKeyFileType`. The
-/// accepted seed reaches the grammar beyond both recipient-string
-/// checksums on the first iteration.
+/// Seeds the accepted `public.key` form of each key type and the
+/// `private.key` signature rejected as `WrongKeyFileType`. The accepted
+/// seeds reach the grammar beyond both recipient-string checksums on the
+/// first iteration. A post-quantum public key cannot be built from fixed
+/// bytes through the public API, so that seed is the committed fixture's
+/// `public.key`.
 fn write_public_key_seeds(fuzz_root: &Path) {
     // Any non-zero 32-byte value satisfies public-key validation.
     let key = PublicKey::from_x25519_bytes([0x2A; 32]).expect("non-zero key material");
@@ -362,6 +390,16 @@ fn write_public_key_seeds(fuzz_root: &Path) {
         "fuzz_public_key_file",
         "generated_public.key",
         valid.as_bytes(),
+    );
+
+    let (_, postquantum_public) = fixture_key_pair(fuzz_root, &POSTQUANTUM_FIXTURE);
+    let postquantum = fs::read(&postquantum_public).unwrap();
+    parse_public_key_file_bytes(&postquantum).expect("post-quantum seed must parse");
+    persist(
+        fuzz_root,
+        "fuzz_public_key_file",
+        "postquantum_public.key",
+        &postquantum,
     );
 
     match parse_public_key_file_bytes(&PRIVATE_KEY_SIGNATURE) {

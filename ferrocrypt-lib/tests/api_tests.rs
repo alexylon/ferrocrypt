@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 
 use ferrocrypt::Passphrase;
 use ferrocrypt::{
-    CryptoError, Decryptor, Encryptor, FormatDefect, HeaderReadLimits, InvalidKdfParams, KdfLimit,
-    KdfParams, KeyPairGenerator, KeyReadLimits, MAGIC, PrivateKey, ProgressEvent, PublicKey,
-    probe_recipient_mode, probe_recipient_mode_with_limits,
+    AuthenticatedRecipientModeKind, CryptoError, Decryptor, Encryptor, FormatDefect,
+    HeaderReadLimits, InvalidKdfParams, KdfLimit, KdfParams, KeyPairGenerator, KeyReadLimits,
+    KeyType, MAGIC, MixingPolicy, PrivateKey, ProgressEvent, PublicKey, probe_recipient_mode,
+    probe_recipient_mode_with_limits,
 };
 use ferrocrypt_test_support::{
     TEST_FAST_KDF_MEM_COST, fast_keypair_generator, fast_passphrase_encryptor,
@@ -424,6 +425,172 @@ fn encryptor_with_recipients_rejects_empty() {
         matches!(err, CryptoError::EmptyRecipientList),
         "expected EmptyRecipientList, got {err:?}"
     );
+}
+
+/// Generates a post-quantum key pair into `dir` with the test-fast Argon2id
+/// parameters.
+fn generate_post_quantum_key_pair(dir: &Path) -> ferrocrypt::KeyGenOutcome {
+    fs::create_dir_all(dir).unwrap();
+    fast_keypair_generator(pass())
+        .key_type(KeyType::X25519MlKem768)
+        .write(dir, |_| {})
+        .expect("post-quantum keygen")
+}
+
+/// Decrypts `fcr` into a fresh `restore` directory with the private key of
+/// `kg`.
+fn decrypt_with(
+    fcr: &Path,
+    kg: &ferrocrypt::KeyGenOutcome,
+    restore: &Path,
+) -> Result<ferrocrypt::DecryptOutcome, CryptoError> {
+    fs::create_dir_all(restore).unwrap();
+    match Decryptor::open(fcr)? {
+        Decryptor::PrivateKey(d) => d.decrypt(
+            PrivateKey::from_key_file(&kg.private_key_path, pass()),
+            restore,
+            |_| {},
+        ),
+        Decryptor::Passphrase(_) => panic!("expected private-key decryptor"),
+        _ => unreachable!("Decryptor is non_exhaustive"),
+    }
+}
+
+/// A post-quantum key pair loads under the default limits, encrypts to
+/// several recipients, and each private key decrypts the file.
+#[test]
+fn post_quantum_key_pairs_round_trip() {
+    let work = fresh_workspace("post_quantum_round_trip");
+    let kg_a = generate_post_quantum_key_pair(&work.join("keys_a"));
+    let kg_b = generate_post_quantum_key_pair(&work.join("keys_b"));
+    let input = work.join("data.txt");
+    fs::write(&input, b"post-quantum payload").unwrap();
+    let out_dir = work.join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    let public_a = PublicKey::from_key_file(&kg_a.public_key_path).expect("read public key");
+    assert_eq!(public_a.key_type(), KeyType::X25519MlKem768);
+    assert_eq!(
+        public_a.to_recipient_string().unwrap(),
+        kg_a.recipient_string
+    );
+    assert_eq!(public_a.fingerprint().unwrap(), kg_a.fingerprint);
+    assert!(
+        kg_a.recipient_string.len() > 1_024,
+        "the default cap admits a long string"
+    );
+
+    let outcome = Encryptor::with_public_keys([
+        public_a,
+        PublicKey::from_key_file(&kg_b.public_key_path).expect("read public key"),
+    ])
+    .expect("with_public_keys")
+    .write(&input, &out_dir, |_| {})
+    .expect("encrypt");
+
+    for (label, kg) in [("a", &kg_a), ("b", &kg_b)] {
+        let decrypted = decrypt_with(
+            &outcome.output_path,
+            kg,
+            &work.join(format!("restored-{label}")),
+        )
+        .expect("decrypt");
+        assert_eq!(
+            decrypted.recipient_mode.kind(),
+            AuthenticatedRecipientModeKind::PublicKey
+        );
+        assert_eq!(
+            fs::read(decrypted.output_path).unwrap(),
+            b"post-quantum payload"
+        );
+    }
+}
+
+/// The public key unlocked from a post-quantum `private.key` is the one
+/// stored beside it, and it has no X25519 form.
+#[test]
+fn post_quantum_private_key_into_public_key_matches_the_generated_public_key() {
+    let work = fresh_workspace("post_quantum_into_public_key");
+    let kg = generate_post_quantum_key_pair(&work.join("keys"));
+
+    let recovered = PrivateKey::from_key_file(&kg.private_key_path, pass())
+        .into_public_key(|_| {})
+        .expect("unlock private key");
+
+    assert_eq!(recovered.key_type(), KeyType::X25519MlKem768);
+    assert_eq!(
+        recovered.to_recipient_string().unwrap(),
+        kg.recipient_string
+    );
+    assert_eq!(recovered.fingerprint().unwrap(), kg.fingerprint);
+    assert!(matches!(
+        recovered.to_x25519_bytes(),
+        Err(CryptoError::InvalidInput(_))
+    ));
+    ferrocrypt::validate_private_key_file(&kg.private_key_path).expect("validate private key");
+    ferrocrypt::validate_public_key_file(&kg.public_key_path).expect("validate public key");
+}
+
+/// One file takes recipients of one key type: an `x25519` recipient beside an
+/// `x25519-mlkem768` one is refused before any work, in either order, with
+/// the report a reader of such a file gives.
+#[test]
+fn encryptor_with_recipients_rejects_mixed_key_types() {
+    let work = fresh_workspace("mixed_key_types");
+    let classic = generate_key_pair(work.join("classic"), pass(), |_| {}).expect("keygen");
+    let post_quantum = generate_post_quantum_key_pair(&work.join("post_quantum"));
+    let read = |kg: &ferrocrypt::KeyGenOutcome| {
+        PublicKey::from_key_file(&kg.public_key_path).expect("read public key")
+    };
+
+    for keys in [
+        [read(&classic), read(&post_quantum)],
+        [read(&post_quantum), read(&classic)],
+    ] {
+        match Encryptor::with_public_keys(keys) {
+            Err(CryptoError::IncompatibleRecipients { type_name, policy }) => {
+                assert_eq!(type_name, "x25519-mlkem768");
+                assert!(matches!(policy, MixingPolicy::Custom { .. }));
+            }
+            other => panic!("expected IncompatibleRecipients, got {other:?}"),
+        }
+    }
+}
+
+/// A key of the other type opens no slot: each key type tries the slots of
+/// its own type only.
+#[test]
+fn a_key_of_the_other_type_opens_no_slot() {
+    let work = fresh_workspace("other_key_type");
+    let classic = generate_key_pair(work.join("classic"), pass(), |_| {}).expect("keygen");
+    let post_quantum = generate_post_quantum_key_pair(&work.join("post_quantum"));
+    let input = work.join("data.txt");
+    fs::write(&input, b"one key type").unwrap();
+
+    for (index, (encrypt_to, decrypt_with_kg, key_type_name)) in [
+        (&classic, &post_quantum, "x25519-mlkem768"),
+        (&post_quantum, &classic, "x25519"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out_dir = work.join(format!("out-{index}"));
+        fs::create_dir_all(&out_dir).unwrap();
+        let outcome = Encryptor::with_public_key(
+            PublicKey::from_key_file(&encrypt_to.public_key_path).expect("read public key"),
+        )
+        .write(&input, &out_dir, |_| {})
+        .expect("encrypt");
+        let restore = work.join(format!("restored-{index}"));
+
+        match decrypt_with(&outcome.output_path, decrypt_with_kg, &restore) {
+            Err(CryptoError::RecipientUnwrapFailed { type_name }) => {
+                assert_eq!(type_name, key_type_name);
+            }
+            other => panic!("expected RecipientUnwrapFailed, got {other:?}"),
+        }
+        assert!(tree_names(&restore).is_empty(), "no output is written");
+    }
 }
 
 #[test]

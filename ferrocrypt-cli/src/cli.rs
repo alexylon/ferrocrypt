@@ -2,12 +2,13 @@ use std::cell::{Cell, RefCell};
 use std::io::{self, IsTerminal, Read, Write, stdin};
 use std::path::{Path, PathBuf};
 
-use clap::{ArgAction, Args, Parser, Subcommand};
+use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use ferrocrypt::Passphrase;
 use ferrocrypt::{
     ArchiveLimits, CryptoError, Decryptor, Encryptor, IncompleteOutputPolicy, KdfLimit, KdfParams,
-    KeyPairGenerator, MAGIC, PRIVATE_KEY_FILENAME, PUBLIC_KEY_FILENAME, PrivateKey, ProgressEvent,
-    PublicKey, default_encrypted_filename, escape_path_for_display, validate_private_key_file,
+    KeyPairGenerator, KeyType, MAGIC, PRIVATE_KEY_FILENAME, PUBLIC_KEY_FILENAME, PrivateKey,
+    ProgressEvent, PublicKey, default_encrypted_filename, escape_path_for_display,
+    validate_private_key_file,
 };
 use rpassword::prompt_password;
 use rustyline::DefaultEditor;
@@ -102,6 +103,26 @@ macro_rules! outln {
     ($($arg:tt)*) => { print_stdout_line(format_args!($($arg)*)) };
 }
 
+/// The key types `keygen` makes, named by their recipient type names.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum KeyTypeArg {
+    /// Classical X25519.
+    #[value(name = "x25519")]
+    X25519,
+    /// Hybrid post-quantum: ML-KEM-768 and X25519 (X-Wing).
+    #[value(name = "x25519-mlkem768")]
+    X25519MlKem768,
+}
+
+impl From<KeyTypeArg> for KeyType {
+    fn from(key_type: KeyTypeArg) -> Self {
+        match key_type {
+            KeyTypeArg::X25519 => KeyType::X25519,
+            KeyTypeArg::X25519MlKem768 => KeyType::X25519MlKem768,
+        }
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(
     author,
@@ -112,7 +133,8 @@ Command-line interface for FerroCrypt.
 
 File format and primitives:
   Passphrase: Argon2id -> HKDF-SHA3-256 -> XChaCha20-Poly1305
-  Public-key: X25519 ECDH -> HKDF-SHA3-256 -> XChaCha20-Poly1305",
+  Public-key: X25519 ECDH or X-Wing (ML-KEM-768 + X25519)
+              -> HKDF-SHA3-256 -> XChaCha20-Poly1305",
     after_help = "\
 Examples:
   ferrocrypt encrypt -i secret.txt -o ./encrypted
@@ -123,6 +145,7 @@ Examples:
   ferrocrypt decrypt -i ./encrypted/secret.fcr -o ./decrypted
   ferrocrypt decrypt -i ./encrypted/secret.fcr -o ./decrypted -K ./keys/private.key
   ferrocrypt keygen  -o ./keys
+  ferrocrypt keygen  -o ./keys -t x25519-mlkem768
   ferrocrypt fingerprint ./keys/public.key
 
 Run <command> --help for full options (e.g. ferrocrypt encrypt --help)"
@@ -411,6 +434,16 @@ pub enum CliCommand {
             help = "Directory to write private.key and public.key"
         )]
         output_dir: PathBuf,
+
+        #[arg(
+            short = 't',
+            long = "key-type",
+            value_name = "TYPE",
+            value_enum,
+            default_value_t = KeyTypeArg::X25519,
+            help = "Kind of key pair"
+        )]
+        key_type: KeyTypeArg,
     },
 
     #[command(visible_alias = "fp", about = "Show public key fingerprint")]
@@ -764,7 +797,10 @@ fn run_command(cmd: CliCommand) -> Result<(), CryptoError> {
             keep_partial,
         ),
 
-        CliCommand::Keygen { output_dir } => run_keygen(output_dir),
+        CliCommand::Keygen {
+            output_dir,
+            key_type,
+        } => run_keygen(output_dir, key_type.into()),
         CliCommand::Fingerprint { public_key_file } => run_fingerprint(public_key_file),
     }
 }
@@ -892,10 +928,10 @@ fn run_decrypt(
     Ok(())
 }
 
-fn run_keygen(output_dir: PathBuf) -> Result<(), CryptoError> {
+fn run_keygen(output_dir: PathBuf, key_type: KeyType) -> Result<(), CryptoError> {
     check_keygen_conflict(&output_dir)?;
     let passphrase = read_passphrase(true)?;
-    let generator = KeyPairGenerator::with_passphrase(passphrase);
+    let generator = KeyPairGenerator::with_passphrase(passphrase).key_type(key_type);
     let generator = match test_fast_kdf_override() {
         Some(fast) => generator.kdf_params(fast),
         None => generator,

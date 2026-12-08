@@ -333,7 +333,7 @@ impl crate::protocol::DecryptionCredential for X25519Credential {
         // sub-millisecond. The parameter is intentionally ignored
         // (per the `DecryptionCredential::unwrap_file_key` contract); the
         // expensive `private.key` Argon2id step happens before the
-        // slot loop, in `recipient::native::x25519::open_x25519_private_key`.
+        // slot loop, in `recipient::native::open_key_file`.
         _on_event: &dyn Fn(&crate::ProgressEvent),
     ) -> Result<Option<FileKey>, CryptoError> {
         let body_array: &[u8; BODY_LENGTH] = body
@@ -376,11 +376,11 @@ pub(crate) fn generate_keypair()
     Ok((secret_material, public_material))
 }
 
-// ─── private.key reader (X25519-specific glue) ─────────────────────────────
+// ─── private.key reader (X25519-specific checks) ───────────────────────────
 
-/// Reads and unlocks a `private.key` file, returning only the raw 32-byte
-/// X25519 secret. Thin wrapper over [`open_x25519_key_file`], which documents
-/// the full contract and the error taxonomy both share.
+/// Reads and unlocks an X25519 `private.key` file, returning only the raw
+/// 32-byte X25519 secret. Thin wrapper over [`open_x25519_key_file`].
+#[cfg(test)]
 pub(crate) fn open_x25519_private_key(
     path: &std::path::Path,
     passphrase: &crate::passphrase::Passphrase,
@@ -403,47 +403,10 @@ pub(crate) struct OpenedX25519KeyFile {
     pub public: [u8; PUBLIC_KEY_SIZE],
 }
 
-/// Reads and unlocks a `private.key` file, returning both halves of the
-/// key pair it holds. Wraps [`crate::key::private::open_private_key`] with
-/// the X25519-specific type-name and length checks. Authenticated TLV
-/// validation is performed by `open_private_key` itself.
-///
-/// Errors:
-/// - [`CryptoError::InputPath`] if the file does not exist
-/// - [`CryptoError::Io`] for other read errors
-/// - [`CryptoError::KeyFileUnlockFailed`] for wrong passphrase or
-///   tampered cleartext (AEAD cannot distinguish)
-/// - [`CryptoError::InvalidInput`] for a passphrase outside the
-///   `FORMAT.md` §2.2 byte-length bound
-/// - [`CryptoError::InvalidKdfParams`] for header KDF fields outside
-///   the structural bounds
-/// - [`CryptoError::KdfResourceCapExceeded`],
-///   [`CryptoError::KdfTimeCostCapExceeded`],
-///   [`CryptoError::KdfLanesCapExceeded`], or [`CryptoError::KdfWorkCapExceeded`]
-///   when stored costs exceed `kdf_limit` (or the library defaults)
-/// - [`CryptoError::PrivateKeyWrappedSecretCapExceeded`] when the
-///   header's `wrapped_secret_len` exceeds `key_read_limits`
-/// - [`CryptoError::UnsupportedVersion`] for a key file from an
-///   unsupported keypair suite
-/// - [`crate::error::FormatDefect::NotAKeyFile`] when the magic bytes do
-///   not identify a FerroCrypt key file
-/// - [`crate::error::FormatDefect::WrongKind`] when a binary FerroCrypt
-///   artifact's `kind` byte is not the private-key kind
-/// - [`crate::error::FormatDefect::MalformedTypeName`] when the stored
-///   `type_name` violates the `FORMAT.md` §3.3 grammar
-/// - [`crate::error::FormatDefect::WrongKeyFileType`] when the file opens
-///   with `fcr1`, the start of every recipient string (`FORMAT.md` §8)
-/// - [`CryptoError::UnsupportedKeyType`] for a `private.key` that wraps a
-///   non-X25519 secret (e.g. a future native key kind)
-/// - [`crate::error::FormatDefect::MalformedPrivateKey`] for a structurally valid
-///   private.key whose authenticated `public_material` is not 32 bytes,
-///   whose decrypted `secret_material` is not 32 bytes, or whose
-///   stored public material does not match
-///   `X25519(secret_material, basepoint)` (the FORMAT.md §8 native
-///   recipient-specific check)
-/// - [`crate::error::FormatDefect::MalformedTlv`] /
-///   [`crate::error::FormatDefect::UnknownCriticalTag`] for malformed or
-///   unknown-critical entries in `ext_bytes`
+/// Reads and unlocks a `private.key` file that must hold an X25519 key:
+/// [`crate::recipient::native::unlock_key_file`] followed by
+/// [`check_opened_private_key`], whose errors it returns.
+#[cfg(test)]
 pub(crate) fn open_x25519_key_file(
     path: &std::path::Path,
     passphrase: &crate::passphrase::Passphrase,
@@ -451,22 +414,32 @@ pub(crate) fn open_x25519_key_file(
     key_read_limits: crate::key::limits::KeyReadLimits,
     on_event: &dyn Fn(&crate::ProgressEvent),
 ) -> Result<OpenedX25519KeyFile, CryptoError> {
-    use crate::error::FormatDefect;
-    use crate::key::files::read_private_key_bytes;
-    use crate::key::private::open_private_key;
+    let opened = crate::recipient::native::unlock_key_file(
+        path,
+        passphrase,
+        kdf_limit,
+        key_read_limits,
+        on_event,
+    )?;
+    check_opened_private_key(opened)
+}
 
-    let wrapped_secret_cap = key_read_limits.private_key_wrapped_secret_len();
-    let bytes = read_private_key_bytes(path, wrapped_secret_cap)?;
-
-    // The unlock runs before the type check, so the type verdict below rests
-    // on authenticated bytes. Checking the cleartext type first would save one
-    // Argon2id run for a key of the wrong type, but a tampered type name could
-    // then turn an unlock failure into a different error.
-    let opened = open_private_key(&bytes, passphrase, kdf_limit, wrapped_secret_cap, on_event)?;
-
+/// Applies the `FORMAT.md` §8 native X25519 rules to an unlocked
+/// `private.key`: the type name, a 32-byte `public_material`, a 32-byte
+/// `secret_material`, and a stored public key equal to
+/// `X25519(secret_material, basepoint)`.
+///
+/// # Errors
+///
+/// - [`CryptoError::UnsupportedKeyType`] when the key is of another type.
+/// - [`FormatDefect::MalformedPrivateKey`] for a wrong length of either
+///   half, or stored public material that does not match the secret.
+pub(crate) fn check_opened_private_key(
+    opened: crate::key::private::OpenedPrivateKey,
+) -> Result<OpenedX25519KeyFile, CryptoError> {
     if opened.type_name != TYPE_NAME {
         return Err(CryptoError::UnsupportedKeyType {
-            type_name: opened.type_name.clone(),
+            type_name: opened.type_name,
         });
     }
 
@@ -505,74 +478,6 @@ pub(crate) fn open_x25519_key_file(
     })
 }
 
-// ─── private.key structural validator (used by fuzz exports) ───────────────
-
-/// Validates the structural shape of a `private.key` file. Does not
-/// attempt to decrypt or derive any keys. Used by
-/// [`crate::validate_private_key_file`] and re-exported via
-/// `fuzz_exports` for the fuzz harness.
-///
-/// Checks, in order (the first three are made by
-/// `PrivateKeyHeader::from_file_bytes`, which the unlock also starts with):
-/// - the file does not open with `fcr1`, the start of every recipient
-///   string; one that does is a `public.key`, refused as
-///   [`crate::error::FormatDefect::WrongKeyFileType`] (`FORMAT.md` §8);
-/// - file is large enough to hold the 90-byte cleartext fixed header;
-/// - the fixed header parses: magic, kind, version, `key_flags == 0`, and the
-///   structural ranges of the length fields and of the KDF parameters;
-/// - the file's total length matches
-///   `90 + type_name_len + public_len + ext_len + wrapped_secret_len`,
-///   the check the unlock also makes before it reads the type name, after
-///   the local caps it applies and this validator does not;
-/// - `type_name` satisfies the `FORMAT.md` §3.3 grammar and is
-///   `"x25519"`; a valid non-X25519 name rejects as
-///   [`CryptoError::UnsupportedKeyType`];
-/// - `public_len` equals the X25519 public-key size (32);
-/// - `wrapped_secret_len` equals the native X25519 wrapped-secret size
-///   (32-byte secret + 16-byte AEAD tag = 48, `FORMAT.md` §8).
-///
-/// Does NOT validate `ext_bytes` TLV canonicity. TLV canonicity runs
-/// only after AEAD-AAD authentication, which structural validation by
-/// definition does not perform.
-pub fn validate_private_key_shape(data: &[u8]) -> Result<(), CryptoError> {
-    use crate::error::FormatDefect;
-    use crate::key::private::{
-        PRIVATE_KEY_HEADER_FIXED_SIZE, PrivateKeyHeader, check_total_file_size,
-    };
-
-    let header = PrivateKeyHeader::from_file_bytes(data)?;
-    check_total_file_size(data.len(), &header)?;
-
-    let type_name_start = PRIVATE_KEY_HEADER_FIXED_SIZE;
-    let type_name_end = type_name_start + header.type_name_len as usize;
-    let type_name = std::str::from_utf8(&data[type_name_start..type_name_end])
-        .map_err(|_| CryptoError::InvalidFormat(FormatDefect::MalformedTypeName))?;
-    // Same order as `open_private_key`: grammar first, so a name that
-    // violates the §3.3 grammar is malformed, not merely unsupported.
-    crate::recipient::name::validate_type_name_grammar(type_name)?;
-    if type_name != TYPE_NAME {
-        return Err(CryptoError::UnsupportedKeyType {
-            type_name: type_name.to_owned(),
-        });
-    }
-
-    if header.public_len != PUBLIC_KEY_SIZE as u32 {
-        return Err(CryptoError::InvalidFormat(
-            FormatDefect::MalformedPrivateKey,
-        ));
-    }
-
-    // The unlock also refuses any other length, after decryption; checking it
-    // here keeps this validator's verdict aligned with what can unlock.
-    if header.wrapped_secret_len != WRAPPED_SECRET_LEN as u32 {
-        return Err(CryptoError::InvalidFormat(
-            FormatDefect::MalformedPrivateKey,
-        ));
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,6 +488,7 @@ mod tests {
     use crate::key::limits::KeyReadLimits;
     use crate::key::private::seal_private_key;
     use crate::passphrase::Passphrase;
+    use crate::recipient::native::validate_private_key_shape;
     use std::fs;
 
     /// FORMAT.md §8 mandates that native X25519 readers compute

@@ -41,8 +41,9 @@ use crate::format::{
     KeypairSuite, KeypairVersionRejection, RECIPIENT_STRING_PREFIX, WRITER_KEYPAIR_SUITE,
     keypair_suite_from_public_key_version, keypair_suite_is_supported, read_u16_be, read_u32_be,
 };
+use crate::key::KeyType;
 use crate::key::limits::KeyReadLimits;
-use crate::recipient::native::x25519::TYPE_NAME as X25519_TYPE_NAME;
+use crate::recipient::native::{x25519, x25519_mlkem768};
 use crate::recipient::{TYPE_NAME_MAX_LEN, validate_type_name_grammar};
 
 /// Wire-version byte the current writer emits at offset 0 of every
@@ -120,9 +121,9 @@ pub(crate) const PUBLIC_KEY_FILE_READ_CAP_BYTES: usize = RECIPIENT_STRING_LEN_MA
 /// Recommended local cap on recipient-string length for untrusted
 /// input, surfaced to callers as
 /// [`KeyReadLimits::RECIPIENT_STRING_CHARS_DEFAULT`]. X25519 produces
-/// ~108 ASCII chars; 1 KiB leaves headroom for future native key types
-/// without forcing every caller to raise the cap.
-pub const RECIPIENT_STRING_LEN_LOCAL_CAP_DEFAULT: usize = 1_024;
+/// 108 ASCII chars and `x25519-mlkem768` 2,017; 4 KiB leaves headroom for
+/// future native key types without forcing every caller to raise the cap.
+pub const RECIPIENT_STRING_LEN_LOCAL_CAP_DEFAULT: usize = 4_096;
 
 /// Characters of the Bech32 checksum that ends every recipient string
 /// (BIP 173).
@@ -214,12 +215,12 @@ pub(crate) fn encode_recipient_string_for_suite(
     type_name: &str,
     key_material: &[u8],
 ) -> Result<String, CryptoError> {
-    check_x25519_material(type_name, key_material)?;
+    check_native_material(type_name, key_material)?;
     encode_recipient_string_inner(suite.public_key_version(), type_name, key_material)
 }
 
 /// Test-only: encodes a recipient string skipping the `FORMAT.md` §7
-/// X25519 ingress rules, so reader-rejection tests and the must-reject
+/// native key-material rules, so reader-rejection tests and the must-reject
 /// corpus can build strings carrying all-zero or aliased material.
 /// Never reachable from production code.
 #[cfg(test)]
@@ -576,63 +577,37 @@ fn ensure_public_key_suite_supported(suite: KeypairSuite) -> Result<(), CryptoEr
     }
 }
 
-/// Canonical X25519-typed Bech32 decoder. Single source of truth for
-/// "given a `fcr1…` recipient string, return raw 32-byte X25519 key
-/// material." [`crate::decode_x25519_recipient_string`] (the public free
-/// function) routes through here so a future cap-policy or type-name
-/// change cannot drift between the public entry points.
-///
-/// Suite-discarding wrapper around [`decode_x25519_recipient_resolved`]:
-/// callers who only need the bytes (the public
-/// `decode_x25519_recipient_string` API)
-/// drop the suite, while in-tree callers that need to preserve the
-/// suite on a resulting `PublicKey` use the resolved variant.
+/// Canonical X25519-typed Bech32 decoder: given a `fcr1…` recipient
+/// string, returns raw 32-byte X25519 key material.
+/// [`crate::decode_x25519_recipient_string`] (the public free function)
+/// routes through here, and this through [`decode_public_key`], so a
+/// future cap-policy or type-name change cannot drift between the public
+/// entry points.
 ///
 /// Validates HRP, BIP 173 checksum, internal SHA3-256 checksum, the
-/// recipient `type_name == "x25519"` constraint, and the 32-byte
-/// key-material length. Applies [`KeyReadLimits::default`] as the local
-/// resource policy.
+/// recipient `type_name == "x25519"` constraint, and the X25519 key-material
+/// rules; a recipient string of any other key type rejects as
+/// [`CryptoError::UnsupportedKeyType`]. Applies [`KeyReadLimits::default`]
+/// as the local resource policy.
 pub(crate) fn decode_x25519_recipient(recipient: &str) -> Result<[u8; 32], CryptoError> {
-    Ok(decode_x25519_recipient_resolved(recipient, KeyReadLimits::default())?.bytes)
+    match decode_public_key(recipient, KeyReadLimits::default())?.material {
+        PublicKeyMaterial::X25519(bytes) => Ok(bytes),
+        other => Err(CryptoError::UnsupportedKeyType {
+            type_name: other.key_type().type_name().to_owned(),
+        }),
+    }
 }
 
-/// Suite-preserving X25519-typed Bech32 decoder. Returns a
-/// [`ResolvedPublicKey`] so [`PublicKey::from_recipient_string`] can
-/// store the recovered keypair suite on the value rather than discard
-/// it and re-tag it with the current writer suite. Same validation as
-/// [`decode_x25519_recipient`].
-pub(crate) fn decode_x25519_recipient_resolved(
+/// Decodes a `fcr1…` recipient string into a [`ResolvedPublicKey`], so
+/// [`PublicKey::from_recipient_string`] can store the recovered keypair
+/// suite on the value rather than discard it and re-tag it with the
+/// current writer suite.
+pub(crate) fn decode_public_key(
     recipient: &str,
     limits: KeyReadLimits,
 ) -> Result<ResolvedPublicKey, CryptoError> {
     let decoded = decode_recipient_string(recipient, limits.recipient_string_chars())?;
-    let suite = decoded.keypair_suite;
-    let bytes = decoded_x25519_bytes(decoded)?;
-    Ok(ResolvedPublicKey { suite, bytes })
-}
-
-/// Once a recipient string has been decoded, verify it carries
-/// X25519 material and extract the raw 32-byte key.
-///
-/// Shared by the recipient-string and key-file parsers. A decoded
-/// non-X25519 type has passed the grammar, checksum, and suite gates,
-/// so it rejects as [`CryptoError::UnsupportedKeyType`], not as a
-/// malformed input. The material itself must pass the shared §7
-/// ingress rules in [`check_x25519_material`] — an RFC 7748 alias of
-/// a valid key is rejected, never normalized, so one curve point
-/// cannot carry two recipient strings or fingerprints.
-fn decoded_x25519_bytes(decoded: DecodedRecipient) -> Result<[u8; 32], CryptoError> {
-    if decoded.type_name != X25519_TYPE_NAME {
-        return Err(CryptoError::UnsupportedKeyType {
-            type_name: decoded.type_name,
-        });
-    }
-    check_x25519_material(X25519_TYPE_NAME, &decoded.key_material)?;
-    decoded
-        .key_material
-        .as_slice()
-        .try_into()
-        .map_err(|_| malformed_public_key())
+    ResolvedPublicKey::from_decoded(decoded)
 }
 
 // Per-field structural checks. `check_key_material_len` is shared by
@@ -732,28 +707,34 @@ fn malformed_public_key() -> CryptoError {
     CryptoError::InvalidFormat(FormatDefect::MalformedPublicKey)
 }
 
-/// Applies the `FORMAT.md` §7 X25519 ingress rules — exactly 32 bytes,
-/// not all zero, canonical §2.4 encoding. The single enforcement site
-/// for every ingress: the decoded-payload readers, the raw-byte
-/// constructor, the encoder, and the fingerprint helpers all call this
-/// (§7 requires writers to run the same checks readers run), so one
-/// curve point cannot acquire a second recipient string or fingerprint
-/// through an RFC 7748 alias.
+/// Applies the `FORMAT.md` §7 native key-material rules: for `x25519`,
+/// exactly 32 bytes, not all zero, canonical §2.4 encoding; for
+/// `x25519-mlkem768`, exactly 1,216 bytes forming a valid X-Wing public key
+/// (§2.5). The single enforcement site for every ingress: the
+/// decoded-payload readers, the raw-byte constructor, the encoder, and the
+/// fingerprint helpers all call this (§7 requires writers to run the same
+/// checks readers run), so one key cannot acquire a second recipient string
+/// or fingerprint through an RFC 7748 alias.
 ///
 /// Other type names carry no material rules this layer can enforce, so
 /// they pass through; the generic grammar and length caps still apply.
-fn check_x25519_material(type_name: &str, key_material: &[u8]) -> Result<(), CryptoError> {
-    if type_name != X25519_TYPE_NAME {
-        return Ok(());
-    }
-    let bytes: &[u8; 32] = key_material
-        .try_into()
-        .map_err(|_| malformed_public_key())?;
-    if crate::recipient::x25519::is_zero_public_key(bytes)
-        || !crate::recipient::x25519::is_canonical_public_key_encoding(bytes)
-    {
+fn check_native_material(type_name: &str, key_material: &[u8]) -> Result<(), CryptoError> {
+    let valid = match KeyType::from_type_name(type_name) {
+        None => return Ok(()),
+        Some(KeyType::X25519) => <&[u8; x25519::PUBLIC_KEY_SIZE]>::try_from(key_material)
+            .is_ok_and(|bytes| {
+                !x25519::is_zero_public_key(bytes)
+                    && x25519::is_canonical_public_key_encoding(bytes)
+            }),
+        Some(KeyType::X25519MlKem768) => {
+            <&[u8; x25519_mlkem768::PUBLIC_KEY_SIZE]>::try_from(key_material)
+                .is_ok_and(x25519_mlkem768::is_valid_public_key)
+        }
+    };
+    if !valid {
         return Err(malformed_public_key());
     }
+
     Ok(())
 }
 
@@ -767,14 +748,14 @@ fn check_x25519_material(type_name: &str, key_material: &[u8]) -> Result<(), Cry
 /// also absent: bumping the wire version of an existing key pair must
 /// not change its user-visible identity.
 ///
-/// Rejects material that fails the `FORMAT.md` §7 X25519 ingress rules
-/// with [`FormatDefect::MalformedPublicKey`], because §7.2 forbids
+/// Rejects material that fails the `FORMAT.md` §7 native key-material
+/// rules with [`FormatDefect::MalformedPublicKey`], because §7.2 forbids
 /// fingerprinting an RFC 7748 alias as a separate key.
 pub(crate) fn fingerprint_bytes(
     type_name: &str,
     key_material: &[u8],
 ) -> Result<[u8; 32], CryptoError> {
-    check_x25519_material(type_name, key_material)?;
+    check_native_material(type_name, key_material)?;
     Ok(public_key_hash(&[], type_name.as_bytes(), key_material))
 }
 
@@ -785,8 +766,7 @@ pub(crate) fn fingerprint_hex(type_name: &str, key_material: &[u8]) -> Result<St
 
 // ─── public.key file grammar and reader ────────────────────────────────────
 
-/// Parses the bytes of a `public.key` file into a resolved X25519
-/// public key. [`read_public_key`] owns the bounded filesystem read;
+/// Parses the bytes of a `public.key` file into a resolved public key. [`read_public_key`] owns the bounded filesystem read;
 /// this function is the single implementation of the content grammar
 /// and provides the arbitrary-byte entry point used by fuzzing.
 ///
@@ -802,7 +782,7 @@ pub(crate) fn fingerprint_hex(type_name: &str, key_material: &[u8]) -> Result<St
 ///
 /// A binary `private.key` signature is classified before UTF-8
 /// decoding and returns [`FormatDefect::WrongKeyFileType`]. A valid
-/// recipient string of a non-X25519 type returns
+/// recipient string of a key type this build does not support returns
 /// [`CryptoError::UnsupportedKeyType`] naming the type.
 ///
 /// Decoding delegates to [`decode_recipient_string`], the single
@@ -822,9 +802,7 @@ pub(crate) fn parse_public_key_file_bytes(
         .map_err(|_| CryptoError::InvalidFormat(FormatDefect::NotAKeyFile))?;
     let recipient = contents.strip_suffix('\n').unwrap_or(contents);
     let decoded = decode_recipient_string(recipient, limits.recipient_string_chars())?;
-    let suite = decoded.keypair_suite;
-    let key = decoded_x25519_bytes(decoded)?;
-    Ok(ResolvedPublicKey { suite, bytes: key })
+    ResolvedPublicKey::from_decoded(decoded)
 }
 
 /// Reads and parses a `public.key` file.
@@ -848,9 +826,10 @@ pub(crate) fn read_public_key(
 
 /// Public recipient key for FerroCrypt public-key encryption.
 ///
-/// Today, public recipient keys are native X25519 public keys. A `PublicKey`
-/// can be read from a `public.key` file, wrap raw 32-byte X25519 public
-/// material, or be decoded from a Bech32 `fcr1…` recipient string. Every
+/// A public recipient key is of one of the native key types ([`KeyType`]):
+/// classical `x25519` or hybrid post-quantum `x25519-mlkem768`. A
+/// `PublicKey` can be read from a `public.key` file, wrap raw 32-byte X25519
+/// public material, or be decoded from a Bech32 `fcr1…` recipient string. Every
 /// constructor resolves its source immediately, so the value holds key
 /// material and never re-reads where that material came from.
 ///
@@ -871,26 +850,90 @@ pub(crate) fn read_public_key(
 /// Cloning retains the resolved key material and suite; it does not read the
 /// source again. Checksums validate the encoding, not the key owner's identity.
 ///
-/// This type implements `Clone` but deliberately not `Copy`: future recipient
-/// types may hold key material that is not `Copy`.
+/// This type implements `Clone` but deliberately not `Copy`: an
+/// `x25519-mlkem768` key holds its 1,216 bytes of key material on the heap.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct PublicKey {
     resolved: ResolvedPublicKey,
 }
 
-/// Internal resolved public-key form: X25519 bytes plus the
-/// [`KeypairSuite`] (crate-internal) the bytes belong to. All three
+/// Key material of a resolved public key, one variant per [`KeyType`].
+/// Every value has passed the `FORMAT.md` §7 rules for its type.
+#[derive(Debug, Clone)]
+pub(crate) enum PublicKeyMaterial {
+    X25519([u8; x25519::PUBLIC_KEY_SIZE]),
+    X25519MlKem768(Box<[u8; x25519_mlkem768::PUBLIC_KEY_SIZE]>),
+}
+
+impl PublicKeyMaterial {
+    /// Validates `key_material` under the `FORMAT.md` §7 rules for
+    /// `key_type`, rejecting a violation as
+    /// [`FormatDefect::MalformedPublicKey`].
+    pub(crate) fn new(key_type: KeyType, key_material: Vec<u8>) -> Result<Self, CryptoError> {
+        check_native_material(key_type.type_name(), &key_material)?;
+        match key_type {
+            KeyType::X25519 => key_material
+                .as_slice()
+                .try_into()
+                .map(Self::X25519)
+                .map_err(|_| malformed_public_key()),
+            KeyType::X25519MlKem768 => key_material
+                .into_boxed_slice()
+                .try_into()
+                .map(Self::X25519MlKem768)
+                .map_err(|_| malformed_public_key()),
+        }
+    }
+
+    pub(crate) const fn key_type(&self) -> KeyType {
+        match self {
+            Self::X25519(_) => KeyType::X25519,
+            Self::X25519MlKem768(_) => KeyType::X25519MlKem768,
+        }
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::X25519(bytes) => bytes,
+            Self::X25519MlKem768(bytes) => bytes.as_slice(),
+        }
+    }
+}
+
+/// Internal resolved public-key form: key material plus the
+/// [`KeypairSuite`] (crate-internal) it belongs to. All three
 /// `PublicKey` construction paths (`from_x25519_bytes`, `from_recipient_string`,
 /// `from_key_file` via `read_public_key`) materialise this shape at
 /// construction, so every [`PublicKey`] carries the suite alongside the
 /// key material. Every byte that reaches the encryption pipeline or the
 /// recipient-string encoder is paired with the suite it belongs to,
 /// not silently re-tagged with the current writer suite.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct ResolvedPublicKey {
     pub suite: KeypairSuite,
-    pub bytes: [u8; 32],
+    pub material: PublicKeyMaterial,
+}
+
+impl ResolvedPublicKey {
+    /// Resolves a decoded recipient payload. Shared by the recipient-string
+    /// and key-file parsers. A decoded type that is not a [`KeyType`] has
+    /// passed the grammar, checksum, and suite gates, so it rejects as
+    /// [`CryptoError::UnsupportedKeyType`], not as a malformed input. The
+    /// material itself must pass [`check_native_material`]: an RFC 7748
+    /// alias of a valid key is rejected, never normalized, so one key cannot
+    /// carry two recipient strings or fingerprints.
+    fn from_decoded(decoded: DecodedRecipient) -> Result<Self, CryptoError> {
+        let Some(key_type) = KeyType::from_type_name(&decoded.type_name) else {
+            return Err(CryptoError::UnsupportedKeyType {
+                type_name: decoded.type_name,
+            });
+        };
+        Ok(Self {
+            suite: decoded.keypair_suite,
+            material: PublicKeyMaterial::new(key_type, decoded.key_material)?,
+        })
+    }
 }
 
 impl PublicKey {
@@ -956,13 +999,21 @@ impl PublicKey {
     /// if `bytes` is the all-zero X25519 public key or a non-canonical
     /// encoding.
     pub fn from_x25519_bytes(bytes: [u8; 32]) -> Result<Self, CryptoError> {
-        check_x25519_material(X25519_TYPE_NAME, &bytes)?;
-        Ok(Self {
+        Ok(Self::from_material(PublicKeyMaterial::new(
+            KeyType::X25519,
+            bytes.to_vec(),
+        )?))
+    }
+
+    /// Wraps validated key material, tagged with the current writer's
+    /// key-pair suite as [`PublicKey::from_x25519_bytes`] tags it.
+    pub(crate) fn from_material(material: PublicKeyMaterial) -> Self {
+        Self {
             resolved: ResolvedPublicKey {
                 suite: WRITER_KEYPAIR_SUITE,
-                bytes,
+                material,
             },
-        })
+        }
     }
 
     /// Decodes a canonical lowercase Bech32 `fcr1…` recipient string
@@ -970,9 +1021,10 @@ impl PublicKey {
     /// [`PublicKey::to_recipient_string`], which is also the content of a
     /// `public.key` file without the optional trailing newline. Validates
     /// HRP, BIP 173 checksum, internal SHA3-256 checksum, payload structural
-    /// fields, type-name grammar, and, for X25519 recipients,
-    /// `type_name == "x25519"` with exactly 32 bytes of non-zero,
-    /// canonically encoded key material (`FORMAT.md` §2.4 / §7).
+    /// fields, type-name grammar, and the key-material rules of the key
+    /// type: for `x25519`, exactly 32 bytes of non-zero, canonically encoded
+    /// key material (`FORMAT.md` §2.4 / §7); for `x25519-mlkem768`, a valid
+    /// 1,216-byte X-Wing public key (`FORMAT.md` §2.5).
     ///
     /// The keypair suite recovered from the wire-version byte is
     /// preserved on the resulting `PublicKey`. Re-encoding via
@@ -1010,24 +1062,27 @@ impl PublicKey {
         recipient: &str,
         limits: KeyReadLimits,
     ) -> Result<Self, CryptoError> {
-        let resolved = decode_x25519_recipient_resolved(recipient, limits)?;
+        let resolved = decode_public_key(recipient, limits)?;
         Ok(Self { resolved })
     }
 
     /// Computes the public-key fingerprint.
     ///
     /// Returns 64 lowercase hexadecimal characters: SHA3-256 over
-    /// `type_name || 0x00 || key_material`, using the `"x25519"` type
-    /// name. The type name and zero-byte delimiter distinguish hash inputs
-    /// for different recipient types. Matches the `ferrocrypt fingerprint`
+    /// `type_name || 0x00 || key_material`, using the key's type name
+    /// (`"x25519"` or `"x25519-mlkem768"`). The type name and zero-byte
+    /// delimiter distinguish hash inputs for different recipient types. Matches the `ferrocrypt fingerprint`
     /// subcommand. Verify this fingerprint through a trusted channel to
     /// establish the recipient's identity.
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`PublicKey::to_x25519_bytes`].
+    /// Returns [`CryptoError::InvalidFormat`] only if the key material no
+    /// longer passes the rules every constructor applied, which cannot
+    /// happen for a value this build constructed.
     pub fn fingerprint(&self) -> Result<String, CryptoError> {
-        fingerprint_hex(X25519_TYPE_NAME, &self.resolved.bytes)
+        let material = &self.resolved.material;
+        fingerprint_hex(material.key_type().type_name(), material.as_bytes())
     }
 
     /// Encodes the key as the canonical lowercase Bech32 `fcr1…`
@@ -1042,15 +1097,21 @@ impl PublicKey {
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`PublicKey::to_x25519_bytes`], plus
+    /// Returns the same errors as [`PublicKey::fingerprint`], plus
     /// [`CryptoError::InternalInvariant`] if canonical Bech32 encoding fails
-    /// for already-validated X25519 bytes.
+    /// for already-validated key material.
     pub fn to_recipient_string(&self) -> Result<String, CryptoError> {
+        let material = &self.resolved.material;
         encode_recipient_string_for_suite(
             self.resolved.suite,
-            X25519_TYPE_NAME,
-            &self.resolved.bytes,
+            material.key_type().type_name(),
+            material.as_bytes(),
         )
+    }
+
+    /// Returns the kind of key pair this public key belongs to.
+    pub fn key_type(&self) -> KeyType {
+        self.resolved.material.key_type()
     }
 
     /// Returns the raw 32-byte X25519 public-key material as an owned
@@ -1058,11 +1119,22 @@ impl PublicKey {
     ///
     /// # Errors
     ///
-    /// Reserved for a future recipient type that carries no X25519 material.
-    /// Every `PublicKey` this build can construct holds a validated X25519
-    /// key, so the call currently always succeeds.
+    /// Returns [`CryptoError::InvalidInput`] for a key of another
+    /// [`KeyType`], which holds no 32-byte X25519 public key: an
+    /// `x25519-mlkem768` key carries an X25519 value only as part of its
+    /// X-Wing public key.
     pub fn to_x25519_bytes(&self) -> Result<[u8; 32], CryptoError> {
-        Ok(self.resolved.bytes)
+        match &self.resolved.material {
+            PublicKeyMaterial::X25519(bytes) => Ok(*bytes),
+            PublicKeyMaterial::X25519MlKem768(_) => Err(CryptoError::InvalidInput(
+                "Public key is not an X25519 key".to_string(),
+            )),
+        }
+    }
+
+    /// Validated key material, for the encryption pipeline.
+    pub(crate) fn material(&self) -> &PublicKeyMaterial {
+        &self.resolved.material
     }
 }
 
@@ -1080,6 +1152,7 @@ impl std::str::FromStr for PublicKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recipient::native::x25519::TYPE_NAME as X25519_TYPE_NAME;
 
     /// 32-byte X25519-shaped fixture key for tests. Contents arbitrary;
     /// public_key encoding is type_name-agnostic.
@@ -1694,14 +1767,20 @@ mod tests {
         }
     }
 
-    /// A key type with larger material than X25519 produces a recipient
-    /// string above the default local cap. [`KeyReadLimits`] lets a
+    /// Key material long enough to put a recipient string above
+    /// [`KeyReadLimits::RECIPIENT_STRING_CHARS_DEFAULT`].
+    const OVER_DEFAULT_CAP_MATERIAL_LEN: usize =
+        KeyReadLimits::RECIPIENT_STRING_CHARS_DEFAULT as usize;
+
+    /// A key type with larger material than the native ones produces a
+    /// recipient string above the default local cap. [`KeyReadLimits`] lets a
     /// caller read such a key: under the default cap the length check
     /// rejects it, and under a raised cap decoding reaches the
     /// key-type check. Both `PublicKey` ingress paths honour the cap.
     #[test]
     fn key_read_limits_raise_the_recipient_string_cap() {
-        let long = encode_recipient_string("future", &[0x11u8; 1024]).unwrap();
+        let long =
+            encode_recipient_string("future", &[0x11u8; OVER_DEFAULT_CAP_MATERIAL_LEN]).unwrap();
         assert!(long.len() > KeyReadLimits::RECIPIENT_STRING_CHARS_DEFAULT as usize);
         let tmp = tempfile::TempDir::new().unwrap();
         let path = tmp.path().join("public.key");
@@ -1742,7 +1821,8 @@ mod tests {
     /// instead of stopping at the cap.
     #[test]
     fn validate_public_key_file_runs_at_the_structural_maxima() {
-        let long = encode_recipient_string("future", &[0x11u8; 1024]).unwrap();
+        let long =
+            encode_recipient_string("future", &[0x11u8; OVER_DEFAULT_CAP_MATERIAL_LEN]).unwrap();
         assert!(long.len() > KeyReadLimits::RECIPIENT_STRING_CHARS_DEFAULT as usize);
         let tmp = tempfile::TempDir::new().unwrap();
         let path = tmp.path().join("public.key");
@@ -1822,9 +1902,9 @@ mod tests {
     #[test]
     fn from_bytes_pins_writer_keypair_suite() {
         let pk = PublicKey::from_x25519_bytes(x25519_key()).unwrap();
-        let resolved = pk.resolved;
+        let resolved = &pk.resolved;
         assert_eq!(resolved.suite, WRITER_KEYPAIR_SUITE);
-        assert_eq!(resolved.bytes, x25519_key());
+        assert_eq!(resolved.material.as_bytes(), x25519_key());
     }
 
     /// `PublicKey::from_recipient_string` recovers the keypair suite
@@ -1848,9 +1928,9 @@ mod tests {
         let original =
             encode_recipient_string_for_suite(KeypairSuite::V1, X25519_TYPE_NAME, &key).unwrap();
         let pk = PublicKey::from_recipient_string(&original).unwrap();
-        let resolved = pk.resolved;
+        let resolved = &pk.resolved;
         assert_eq!(resolved.suite, KeypairSuite::V1);
-        assert_eq!(resolved.bytes, key);
+        assert_eq!(resolved.material.as_bytes(), key);
         let re_encoded = pk.to_recipient_string().unwrap();
         assert_eq!(re_encoded, original);
     }
@@ -1870,8 +1950,8 @@ mod tests {
             KeyReadLimits::default(),
         )
         .unwrap();
-        assert_eq!(bare.bytes, key);
-        assert_eq!(with_newline.bytes, key);
+        assert_eq!(bare.material.as_bytes(), key);
+        assert_eq!(with_newline.material.as_bytes(), key);
         assert_eq!(bare.suite, with_newline.suite);
     }
 
@@ -1904,7 +1984,8 @@ mod tests {
     /// LF is removed from a file, so every other LF and CR counts as text.
     #[test]
     fn over_cap_text_with_whitespace_is_refused_for_its_length_by_both_readers() {
-        let over_cap = encode_recipient_string("future", &[0x11u8; 1024]).unwrap();
+        let over_cap =
+            encode_recipient_string("future", &[0x11u8; OVER_DEFAULT_CAP_MATERIAL_LEN]).unwrap();
         let limits = KeyReadLimits::default();
         assert!(over_cap.len() > limits.recipient_string_chars());
         let mut tab_inside = over_cap.clone();
@@ -1996,7 +2077,7 @@ mod tests {
         std::fs::write(tmp.path(), s.as_bytes()).unwrap();
         let resolved = read_public_key(tmp.path(), KeyReadLimits::default()).unwrap();
         assert_eq!(resolved.suite, KeypairSuite::V1);
-        assert_eq!(resolved.bytes, key);
+        assert_eq!(resolved.material.as_bytes(), key);
     }
 
     /// `to_recipient_string` for a `from_x25519_bytes`-built `PublicKey`

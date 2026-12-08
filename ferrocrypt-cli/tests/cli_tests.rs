@@ -827,6 +827,75 @@ fn test_cli_keygen_prints_recipient() {
 /// Reads the canonical `fcr1...` recipient string out of a `public.key` file
 /// the way the CLI's `recipient` subcommand used to. The subcommand was
 /// removed because `public.key` is already a UTF-8 single-line text file.
+/// `keygen -t x25519-mlkem768` makes a post-quantum key pair, whose
+/// recipient string the default limits accept, and its private key decrypts
+/// a file encrypted to that string.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "full Argon2id; see file-level note")]
+fn test_cli_post_quantum_keygen_encrypt_decrypt() {
+    let test_dir = setup_test_dir("cli_post_quantum");
+    let keys_dir = test_dir.join("keys");
+    let input_file = test_dir.join("data.txt");
+    let encrypt_dir = test_dir.join("encrypted");
+    let decrypt_dir = test_dir.join("decrypted");
+    for dir in [&keys_dir, &encrypt_dir, &decrypt_dir] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let content = "Post-quantum encryption test data";
+    create_test_file(&input_file, content);
+    let binary = get_binary_path();
+
+    let keygen_output = cli_command(&binary)
+        .args(["keygen", "-t", "x25519-mlkem768", "-o"])
+        .arg(&keys_dir)
+        .env("FERROCRYPT_PASSPHRASE", "key_pass")
+        .output()
+        .expect("Failed to execute keygen");
+    assert!(
+        keygen_output.status.success(),
+        "Keygen failed: {}",
+        String::from_utf8_lossy(&keygen_output.stderr)
+    );
+    let recipient = read_recipient_from_public_key(&keys_dir.join("public.key"));
+
+    let encrypt_output = cli_command(&binary)
+        .arg("encrypt")
+        .arg("-i")
+        .arg(&input_file)
+        .arg("-o")
+        .arg(&encrypt_dir)
+        .arg("-r")
+        .arg(&recipient)
+        .output()
+        .expect("Failed to execute encrypt");
+    assert!(
+        encrypt_output.status.success(),
+        "Encryption failed: {}",
+        String::from_utf8_lossy(&encrypt_output.stderr)
+    );
+
+    let decrypt_output = cli_command(&binary)
+        .arg("decrypt")
+        .arg("-i")
+        .arg(encrypt_dir.join("data.fcr"))
+        .arg("-o")
+        .arg(&decrypt_dir)
+        .arg("-K")
+        .arg(keys_dir.join("private.key"))
+        .env("FERROCRYPT_PASSPHRASE", "key_pass")
+        .output()
+        .expect("Failed to execute decrypt");
+    assert!(
+        decrypt_output.status.success(),
+        "Decryption failed: {}",
+        String::from_utf8_lossy(&decrypt_output.stderr)
+    );
+
+    let decrypted_content =
+        fs::read_to_string(decrypt_dir.join("data.txt")).expect("Failed to read decrypted file");
+    assert_eq!(content, decrypted_content);
+}
+
 fn read_recipient_from_public_key(public_key: &Path) -> String {
     fs::read_to_string(public_key)
         .expect("read public.key")

@@ -164,6 +164,10 @@ fn error_matches(class: &str, e: &CryptoError) -> bool {
             e,
             CryptoError::HeaderMacFailedAfterUnwrap { type_name } if type_name == "x25519"
         ),
+        "HeaderMacFailedAfterUnwrap(x25519-mlkem768)" => matches!(
+            e,
+            CryptoError::HeaderMacFailedAfterUnwrap { type_name } if type_name == "x25519-mlkem768"
+        ),
         "RecipientUnwrapFailed(argon2id)" => matches!(
             e,
             CryptoError::RecipientUnwrapFailed { type_name } if type_name == "argon2id"
@@ -171,6 +175,10 @@ fn error_matches(class: &str, e: &CryptoError) -> bool {
         "RecipientUnwrapFailed(x25519)" => matches!(
             e,
             CryptoError::RecipientUnwrapFailed { type_name } if type_name == "x25519"
+        ),
+        "RecipientUnwrapFailed(x25519-mlkem768)" => matches!(
+            e,
+            CryptoError::RecipientUnwrapFailed { type_name } if type_name == "x25519-mlkem768"
         ),
         // The unknown recipient's name is a corpus choice, so read it
         // from the manifest rather than repeating it here.
@@ -182,6 +190,10 @@ fn error_matches(class: &str, e: &CryptoError) -> bool {
         "IncompatibleRecipients(argon2id)" => matches!(
             e,
             CryptoError::IncompatibleRecipients { type_name, .. } if type_name == "argon2id"
+        ),
+        "IncompatibleRecipients(x25519-mlkem768)" => matches!(
+            e,
+            CryptoError::IncompatibleRecipients { type_name, .. } if type_name == "x25519-mlkem768"
         ),
         "InvalidInput" => matches!(e, CryptoError::InvalidInput(_)),
         other => panic!("manifest names an error class this test does not map: {other}"),

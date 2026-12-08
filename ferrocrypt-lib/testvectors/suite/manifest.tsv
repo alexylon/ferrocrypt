@@ -100,3 +100,28 @@ cases/public-key-wrong-length.key	read-public-key	-	error	InvalidFormat(Malforme
 cases/fca-path-bidi-override.fcr	decrypt	passphrase:suite-passphrase-not-secret-do-not-reuse	error	UnsafeArchivePath	Unsafe archive path (contains a control, text-direction, or line-break character): holiday\u{202e}gpj.sh
 cases/fca-path-line-separator.fcr	decrypt	passphrase:suite-passphrase-not-secret-do-not-reuse	error	UnsafeArchivePath	Unsafe archive path (contains a control, text-direction, or line-break character): two\u{2028}lines.txt
 cases/fca-path-bidi-mark.fcr	decrypt	passphrase:suite-passphrase-not-secret-do-not-reuse	ok	-	-
+cases/x25519-mlkem768-valid.fcr	decrypt	private-key:keys/recipient-pq-a.private.key,unlock=suite-passphrase-not-secret-do-not-reuse	ok	-	-
+cases/x25519-mlkem768-multi-valid.fcr	decrypt	private-key:keys/recipient-pq-a.private.key,unlock=suite-passphrase-not-secret-do-not-reuse	ok	-	-
+cases/x25519-mlkem768-multi-valid.fcr	decrypt	private-key:keys/recipient-pq-b.private.key,unlock=suite-passphrase-not-secret-do-not-reuse	ok	-	-
+cases/x25519-mlkem768-valid.fcr	decrypt	private-key:keys/recipient-pq-b.private.key,unlock=suite-passphrase-not-secret-do-not-reuse	error	RecipientUnwrapFailed(x25519-mlkem768)	Decryption failed: no matching recipient or modified file
+cases/x25519-mlkem768-valid.fcr	decrypt	private-key:keys/recipient-a.private.key,unlock=suite-passphrase-not-secret-do-not-reuse	error	RecipientUnwrapFailed(x25519)	Decryption failed: no matching recipient or modified file
+cases/header-mac-tampered-x25519-mlkem768.fcr	decrypt	private-key:keys/recipient-pq-a.private.key,unlock=suite-passphrase-not-secret-do-not-reuse	error	HeaderMacFailedAfterUnwrap(x25519-mlkem768)	Decryption failed: file header was modified or corrupted
+cases/x25519-mlkem768-mlkem-ciphertext-tamper.fcr	decrypt	private-key:keys/recipient-pq-a.private.key,unlock=suite-passphrase-not-secret-do-not-reuse	error	RecipientUnwrapFailed(x25519-mlkem768)	Decryption failed: no matching recipient or modified file
+cases/x25519-mlkem768-ephemeral-tamper.fcr	decrypt	private-key:keys/recipient-pq-a.private.key,unlock=suite-passphrase-not-secret-do-not-reuse	error	RecipientUnwrapFailed(x25519-mlkem768)	Decryption failed: no matching recipient or modified file
+cases/x25519-mlkem768-wrap-nonce-tamper.fcr	decrypt	private-key:keys/recipient-pq-a.private.key,unlock=suite-passphrase-not-secret-do-not-reuse	error	RecipientUnwrapFailed(x25519-mlkem768)	Decryption failed: no matching recipient or modified file
+cases/x25519-mlkem768-wrappedkey-tamper.fcr	decrypt	private-key:keys/recipient-pq-a.private.key,unlock=suite-passphrase-not-secret-do-not-reuse	error	RecipientUnwrapFailed(x25519-mlkem768)	Decryption failed: no matching recipient or modified file
+cases/x25519-mlkem768-zero-ephemeral.fcr	decrypt	-	error	InvalidFormat(MalformedRecipientEntry)	Recipient entry is malformed
+cases/x25519-mlkem768-noncanonical-ephemeral.fcr	decrypt	-	error	InvalidFormat(MalformedRecipientEntry)	Recipient entry is malformed
+cases/x25519-mlkem768-small-order-ephemeral.fcr	decrypt	private-key:keys/recipient-pq-a.private.key,unlock=suite-passphrase-not-secret-do-not-reuse	error	InvalidFormat(MalformedRecipientEntry)	Recipient entry is malformed
+cases/x25519-mlkem768-invalid-length.fcr	decrypt	-	error	InvalidFormat(MalformedRecipientEntry)	Recipient entry is malformed
+cases/x25519-mlkem768-invalid-flag.fcr	decrypt	-	error	InvalidFormat(MalformedRecipientEntry)	Recipient entry is malformed
+cases/recipient-mixed-x25519-mlkem768.fcr	decrypt	-	error	IncompatibleRecipients(x25519-mlkem768)	Recipient `x25519-mlkem768` mixed with another recipient
+keys/recipient-pq-a.public.key	read-public-key	-	ok	-	-
+keys/recipient-pq-b.public.key	read-public-key	-	ok	-	-
+keys/recipient-pq-a.private.key	validate-private-key	-	ok	-	-
+cases/public-key-x25519-mlkem768-x25519-alias.key	read-public-key	-	error	InvalidFormat(MalformedPublicKey)	Public key is malformed
+cases/public-key-x25519-mlkem768-x25519-zero.key	read-public-key	-	error	InvalidFormat(MalformedPublicKey)	Public key is malformed
+cases/public-key-x25519-mlkem768-mlkem-coefficient.key	read-public-key	-	error	InvalidFormat(MalformedPublicKey)	Public key is malformed
+cases/public-key-x25519-mlkem768-wrong-length.key	read-public-key	-	error	InvalidFormat(MalformedPublicKey)	Public key is malformed
+cases/privatekey-x25519-mlkem768-public-mismatch.private.key	validate-private-key	-	ok	-	-
+cases/x25519-mlkem768-valid.fcr	decrypt	private-key:cases/privatekey-x25519-mlkem768-public-mismatch.private.key,unlock=suite-passphrase-not-secret-do-not-reuse	error	InvalidFormat(MalformedPrivateKey)	Private key is malformed

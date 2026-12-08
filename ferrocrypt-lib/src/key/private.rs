@@ -854,6 +854,7 @@ mod tests {
         let (private_key_path, public_key_path, _recipient, _fingerprint) =
             crate::protocol::generate_key_pair(
                 Passphrase::new("kp"),
+                crate::KeyType::X25519,
                 &KdfParams::test_fast_default(),
                 None,
                 tmp.path(),

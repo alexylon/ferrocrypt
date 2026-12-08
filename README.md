@@ -165,6 +165,17 @@ This creates `public.key` and a password-protected `private.key`. Share the
 public key with anyone who needs to encrypt files for you. Keep the private key
 and its password secret, and keep a backup of both.
 
+To protect files against a future quantum computer, create a post-quantum key
+pair instead. It combines ML-KEM-768 with X25519 (X-Wing), so a file stays
+secret unless both are broken:
+
+```bash
+ferrocrypt keygen -o ./keys -t x25519-mlkem768
+```
+
+Its public key is longer but is used the same way. One encrypted file cannot
+have both post-quantum and X25519 recipients.
+
 Before encrypting for someone else, compare their public-key fingerprint over a
 trusted channel, such as a phone call. `keygen` prints the fingerprint of each
 new key pair; for an existing public key file, run:
@@ -236,6 +247,7 @@ in a terminal and refuses in a script. Use `--allow-double-encrypt` to permit it
 | `-k, --public-key` | `encrypt` | Public key file; repeatable |
 | `-r, --recipient` | `encrypt` | Public recipient string; repeatable |
 | `-K, --private-key` | `decrypt` | Private key file for public-key decryption |
+| `-t, --key-type` | `keygen` | `x25519` (default) or `x25519-mlkem768` (post-quantum) |
 | `--allow-double-encrypt` | `encrypt` | Allow encrypting an already encrypted file |
 | `--keep-partial` | `decrypt` | Keep incomplete output after an error for inspection or recovery |
 
@@ -499,7 +511,7 @@ OpenSSL. The library forbids `unsafe` code.
 |---|---|
 | File encryption | XChaCha20-Poly1305 STREAM-BE32, in 64 KiB chunks |
 | Password processing | Argon2id |
-| Public-key agreement | X25519 |
+| Public-key agreement | X25519, or X-Wing (ML-KEM-768 + X25519) for post-quantum keys |
 | Key derivation | HKDF-SHA3-256 |
 | Header integrity | HMAC-SHA3-256 |
 | Public-key fingerprints | SHA3-256 |

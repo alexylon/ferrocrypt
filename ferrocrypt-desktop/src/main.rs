@@ -7,7 +7,7 @@ use ferrocrypt::Passphrase;
 use ferrocrypt::{
     CryptoError, Decryptor, Encryptor, KdfLimit, KdfParams, KeyPairGenerator, KeyType,
     PRIVATE_KEY_FILENAME, PUBLIC_KEY_FILENAME, PrivateKey, ProgressEvent, PublicKey,
-    UnauthenticatedRecipientMode, default_encrypted_filename, escape_path_for_display,
+    default_encrypted_filename, escape_path_for_display, probe_private_key_type,
     probe_recipient_mode, validate_private_key_file,
 };
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -53,16 +53,18 @@ fn has_selected_public_key(selected: &SelectedPublicKey) -> bool {
     lock_selected_public_key(selected).is_some()
 }
 
-/// Drops the retained recipient key together with the fingerprint describing
-/// it.
+/// Drops the retained recipient key together with the fingerprint and the
+/// key type describing it.
 ///
-/// The two always move together, and only recipient encryption uses the key,
-/// in the one mode that shows the fingerprint. A key retained without its
-/// fingerprint could be encrypted to without the user seeing which key it
-/// is, so every path that clears one clears the other through this function.
+/// The three always move together, and only recipient encryption uses the
+/// key, in the one mode that shows the fingerprint and the key type. A key
+/// retained without them could be encrypted to without the user seeing which
+/// key it is, so every path that clears one clears the others through this
+/// function.
 fn forget_selected_key(app: &AppWindow, selected: &SelectedPublicKey) {
     store_selected_public_key(selected, None);
     show_fingerprint(app, "");
+    app.set_public_key_type(Default::default());
 }
 
 /// A zero-width space: invisible, but a place where a line may break.
@@ -734,19 +736,23 @@ fn apply_input_path(app: &AppWindow, path: PathBuf, selected_public_key: &Select
             }
         });
 
-    let (detected_mode, input_reason) = match detect_mode_from_path(&selected) {
-        Ok(mode) => (mode, String::new()),
+    let (detected, input_reason) = match detect_mode_from_path(&selected) {
+        Ok(detected) => (detected, String::new()),
         Err(e @ (CryptoError::Io(_) | CryptoError::InputPath | CryptoError::InvalidInput(_))) => {
             // The path could not be read, or is not a file or folder. Clear
             // whatever was selected before, so a failed pick never leaves the
             // previous file ready to run. With no input selected the Start
             // button turns itself off.
-            app.set_status_err(elide_error_for_status(&e.to_string()).into());
             app.set_input_path(Default::default());
             app.set_input_path_display(Default::default());
             app.set_input_reason(Default::default());
+            app.set_input_key_type(Default::default());
             app.set_output_path(Default::default());
             app.set_output_path_display(Default::default());
+            // A private key refused for the last file's key type is checked
+            // again without it.
+            show_key_for_mode(app, selected_public_key);
+            app.set_status_err(elide_error_for_status(&e.to_string()).into());
             check_conflicts(app);
             return;
         }
@@ -760,6 +766,10 @@ fn apply_input_path(app: &AppWindow, path: PathBuf, selected_public_key: &Select
         Err(_) if validate_private_key_file(Path::new(&selected)).is_ok() => (None, String::new()),
         Err(e) => (None, e.to_string()),
     };
+    let detected_mode = detected.map(|(mode, _)| mode);
+    let input_key_type = detected
+        .and_then(|(_, key_type)| key_type)
+        .map_or("", key_type_words);
     let is_decrypt = detected_mode.is_some_and(is_decrypt_mode);
 
     let inpath_elide = if app.get_combined_picker() {
@@ -770,6 +780,7 @@ fn apply_input_path(app: &AppWindow, path: PathBuf, selected_public_key: &Select
     app.set_input_path_display(elide_path(&selected, inpath_elide).into());
     app.set_input_path(selected.clone().into());
     app.set_input_reason(input_reason.into());
+    app.set_input_key_type(input_key_type.into());
     let old_mode = app.get_mode();
     let new_mode = next_mode(old_mode, detected_mode);
     let mode_changed = new_mode != old_mode;
@@ -1010,6 +1021,7 @@ fn clear_all_but_key(app: &AppWindow) {
     app.set_input_path(empty.clone());
     app.set_input_path_display(empty.clone());
     app.set_input_reason(empty.clone());
+    app.set_input_key_type(empty.clone());
     app.set_output_path(empty.clone());
     app.set_output_path_display(empty.clone());
     app.set_password(empty.clone());
@@ -1199,6 +1211,7 @@ fn validate_selected_key(app: &AppWindow, key_path: &str, selected: &SelectedPub
                 .and_then(|key| key.fingerprint().map(|fp| (key, fp)));
             match loaded {
                 Ok((key, fp)) => {
+                    app.set_public_key_type(key_type_words(key.key_type()).into());
                     store_selected_public_key(selected, Some(key));
                     show_fingerprint(app, &fp);
                     app.set_key_invalid(false);
@@ -1212,9 +1225,12 @@ fn validate_selected_key(app: &AppWindow, key_path: &str, selected: &SelectedPub
             }
         }
         MODE_RECIPIENT_DECRYPT => {
-            if let Err(e) = validate_private_key_file(key_path) {
+            let checked = probe_private_key_type(key_path)
+                .map_err(|e| e.to_string())
+                .and_then(|key_type| check_private_key_type(&app.get_input_key_type(), key_type));
+            if let Err(message) = checked {
                 app.set_key_invalid(true);
-                app.set_status_err(elide_error_for_status(&e.to_string()).into());
+                app.set_status_err(elide_error_for_status(&message).into());
             } else {
                 app.set_key_invalid(false);
                 app.set_status_err(Default::default());
@@ -1224,14 +1240,52 @@ fn validate_selected_key(app: &AppWindow, key_path: &str, selected: &SelectedPub
     }
 }
 
-fn detect_mode_from_path(path: &str) -> Result<Option<i32>, ferrocrypt::CryptoError> {
-    match probe_recipient_mode(Path::new(path))? {
-        Some(UnauthenticatedRecipientMode::Passphrase) => Ok(Some(MODE_PASSPHRASE_DECRYPT)),
-        Some(UnauthenticatedRecipientMode::PublicKey) => Ok(Some(MODE_RECIPIENT_DECRYPT)),
+/// The decrypt mode for the encrypted file at `path`, with the key type of
+/// its recipients for a public-key file, or `None` for a file that is not
+/// encrypted.
+fn detect_mode_from_path(path: &str) -> Result<Option<(i32, Option<KeyType>)>, CryptoError> {
+    let path = Path::new(path);
+
+    // One header read gives both the mode and the key type. Only a file that
+    // cannot be opened for decryption is probed, to tell an ordinary file,
+    // which the probe reports as `None`, from a damaged encrypted one.
+    match Decryptor::open(path) {
+        Ok(Decryptor::Passphrase(_)) => Ok(Some((MODE_PASSPHRASE_DECRYPT, None))),
+        Ok(Decryptor::PrivateKey(decryptor)) => {
+            Ok(Some((MODE_RECIPIENT_DECRYPT, Some(decryptor.key_type()))))
+        }
         // An encrypted file of a mode this app does not know is one it cannot
         // decrypt, and must not pass for an ordinary file.
-        Some(_) => Err(CryptoError::NoSupportedRecipient),
-        None => Ok(None),
+        Ok(_) => Err(CryptoError::NoSupportedRecipient),
+        Err(error) => match probe_recipient_mode(path)? {
+            None => Ok(None),
+            Some(_) => Err(error),
+        },
+    }
+}
+
+/// Refuses a private key of `key_type` for a file whose recipients are of
+/// another type, named by `file_key_type` as the form shows it: such a key
+/// can never open the file. Passes when either type is one this app cannot
+/// name.
+fn check_private_key_type(file_key_type: &str, key_type: KeyType) -> Result<(), String> {
+    let key_words = key_type_words(key_type);
+    if file_key_type.is_empty() || key_words.is_empty() || key_words == file_key_type {
+        return Ok(());
+    }
+
+    Err(format!(
+        "This file needs a {file_key_type} private key, not a {key_words} one"
+    ))
+}
+
+/// How the form names `key_type` inside a sentence; empty for a type this
+/// app does not know.
+fn key_type_words(key_type: KeyType) -> &'static str {
+    match key_type {
+        KeyType::X25519 => "standard",
+        KeyType::X25519MlKem768 => "post-quantum",
+        _ => "",
     }
 }
 
@@ -1625,20 +1679,26 @@ mod tests {
         let pw_fcr = run(MODE_PASSPHRASE_ENCRYPT, &input, &pw_out, dummy_key).expect("pw encrypt");
         assert_eq!(
             detect_mode_from_path(pw_fcr.to_str().unwrap()).unwrap(),
-            Some(MODE_PASSPHRASE_DECRYPT)
+            Some((MODE_PASSPHRASE_DECRYPT, None))
         );
 
-        // A recipient-sealed file routes to the recipient-decrypt mode.
-        let keys = root.join("keys");
-        fs::create_dir_all(&keys).unwrap();
-        let pub_key = run(MODE_KEYGEN, dummy_key, &keys, dummy_key).expect("keygen");
-        let rc_out = root.join("rc_out");
-        fs::create_dir_all(&rc_out).unwrap();
-        let rc_fcr = run(MODE_RECIPIENT_ENCRYPT, &input, &rc_out, &pub_key).expect("rc encrypt");
-        assert_eq!(
-            detect_mode_from_path(rc_fcr.to_str().unwrap()).unwrap(),
-            Some(MODE_RECIPIENT_DECRYPT)
-        );
+        // A recipient-sealed file routes to the recipient-decrypt mode, with
+        // the key type of its recipients.
+        for (name, key_type) in [
+            ("x25519", KeyType::X25519),
+            ("post_quantum", KeyType::X25519MlKem768),
+        ] {
+            let pub_key = generate_test_key_pair_of_type(&root.join(name), key_type);
+            let rc_out = root.join(format!("{name}_out"));
+            fs::create_dir_all(&rc_out).unwrap();
+            let rc_fcr =
+                run(MODE_RECIPIENT_ENCRYPT, &input, &rc_out, &pub_key).expect("rc encrypt");
+            assert_eq!(
+                detect_mode_from_path(rc_fcr.to_str().unwrap()).unwrap(),
+                Some((MODE_RECIPIENT_DECRYPT, Some(key_type))),
+                "{name}"
+            );
+        }
 
         // A plaintext file and an empty file are not FerroCrypt payloads, so
         // detection returns None (the UI then treats them as encrypt input).
@@ -2802,6 +2862,12 @@ mod tests {
     /// Generates a key pair in `dir` with fast Argon2id and returns the path
     /// of its public key.
     fn generate_test_key_pair(dir: &Path) -> PathBuf {
+        generate_test_key_pair_of_type(dir, KeyType::X25519)
+    }
+
+    /// Generates a key pair of `key_type` in `dir` with fast Argon2id and
+    /// returns the path of its public key.
+    fn generate_test_key_pair_of_type(dir: &Path, key_type: KeyType) -> PathBuf {
         run_operation(
             Operation {
                 mode: MODE_KEYGEN,
@@ -2811,7 +2877,7 @@ mod tests {
                 key_path: Path::new(""),
                 public_key: None,
                 kdf_params: Some(fast_kdf_params()),
-                key_type: KeyType::X25519,
+                key_type,
             },
             Passphrase::new("desktop-test-key-passphrase"),
             &|_: &ProgressEvent| {},
@@ -3239,6 +3305,153 @@ mod tests {
             MODE_RECIPIENT_ENCRYPT,
             "the other tab did not switch"
         );
+    }
+
+    /// The form names the key type of the public key it encrypts a source to
+    /// and of the encrypted file it decrypts. Reset clears both.
+    #[test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "needs Slint debug info, which is compiled in only when debug assertions are on"
+    )]
+    fn the_form_names_the_key_type() {
+        let dir = fs_matrix_tempdir().expect("tempdir");
+        let source = dir.path().join("source.txt");
+        fs::write(&source, b"plain text").unwrap();
+        let selected: SelectedPublicKey = Arc::new(Mutex::new(None));
+
+        let app = headless_app();
+        app.show().unwrap();
+        let text = |id: &str| {
+            ElementHandle::find_by_element_id(&app, id)
+                .next()
+                .unwrap_or_else(|| panic!("no element {id}"))
+                .accessible_label()
+                .unwrap_or_default()
+                .to_string()
+        };
+
+        for (name, key_type, words) in [
+            ("x25519", KeyType::X25519, "standard"),
+            ("post_quantum", KeyType::X25519MlKem768, "post-quantum"),
+        ] {
+            let key_dir = dir.path().join(name);
+            let public_key = generate_test_key_pair_of_type(&key_dir, key_type);
+            app.set_mode(MODE_RECIPIENT_ENCRYPT);
+            apply_key_path(&app, public_key, MODE_RECIPIENT_ENCRYPT, &selected);
+            assert_eq!(
+                text("AppWindow::fp-label"),
+                format!("Fingerprint of the {words} key")
+            );
+            assert_eq!(
+                text("AppWindow::mode-hint"),
+                "Encrypt with a public key, decrypt with a private key",
+                "{name}: no source is selected yet"
+            );
+            apply_input_path(&app, source.clone(), &selected);
+            assert_eq!(
+                text("AppWindow::mode-hint"),
+                format!("Encrypt with a {words} public key")
+            );
+
+            let sealed = run_operation(
+                Operation {
+                    mode: MODE_RECIPIENT_ENCRYPT,
+                    input: &source,
+                    output_dir: &key_dir,
+                    save_as: None,
+                    key_path: Path::new(""),
+                    public_key: take_selected_public_key(&selected),
+                    kdf_params: None,
+                    key_type,
+                },
+                Passphrase::new("unused"),
+                &|_: &ProgressEvent| {},
+            )
+            .expect("recipient encrypt");
+            apply_input_path(&app, sealed, &selected);
+            assert_eq!(app.get_mode(), MODE_RECIPIENT_DECRYPT);
+            assert_eq!(
+                text("AppWindow::mode-hint"),
+                format!("Decrypt a file with a {words} private key")
+            );
+
+            clear_fields(&app, &selected);
+            assert_eq!(app.get_input_key_type(), "", "{name}");
+            assert_eq!(app.get_public_key_type(), "", "{name}");
+        }
+    }
+
+    /// A private key of another type than the selected file's recipients is
+    /// refused when it is chosen, since it can never open the file, and is
+    /// accepted again once a file of its type is selected.
+    #[test]
+    fn a_private_key_of_another_type_is_refused() {
+        let dir = fs_matrix_tempdir().expect("tempdir");
+        let source = dir.path().join("source.txt");
+        fs::write(&source, b"plain text").unwrap();
+        let selected: SelectedPublicKey = Arc::new(Mutex::new(None));
+        let app = headless_app();
+
+        // An encrypted file and the private key that opens it, for each type.
+        let [standard, post_quantum] = [KeyType::X25519, KeyType::X25519MlKem768].map(|key_type| {
+            let key_dir = dir.path().join(key_type_words(key_type));
+            let public_key = generate_test_key_pair_of_type(&key_dir, key_type);
+            let file = run_operation(
+                Operation {
+                    mode: MODE_RECIPIENT_ENCRYPT,
+                    input: &source,
+                    output_dir: &key_dir,
+                    save_as: None,
+                    key_path: Path::new(""),
+                    public_key: Some(PublicKey::from_key_file(&public_key).expect("public key")),
+                    kdf_params: None,
+                    key_type,
+                },
+                Passphrase::new("unused"),
+                &|_: &ProgressEvent| {},
+            )
+            .expect("recipient encrypt");
+            (file, key_dir.join(PRIVATE_KEY_FILENAME))
+        });
+
+        apply_input_path(&app, post_quantum.0.clone(), &selected);
+        apply_key_path(&app, standard.1.clone(), MODE_RECIPIENT_DECRYPT, &selected);
+        assert!(app.get_key_invalid());
+        assert_eq!(
+            app.get_status_err(),
+            "This file needs a post-quantum private key, not a standard one"
+        );
+
+        apply_key_path(
+            &app,
+            post_quantum.1.clone(),
+            MODE_RECIPIENT_DECRYPT,
+            &selected,
+        );
+        assert!(!app.get_key_invalid());
+        assert_eq!(app.get_status_err(), "");
+
+        apply_key_path(&app, standard.1.clone(), MODE_RECIPIENT_DECRYPT, &selected);
+        assert!(app.get_key_invalid());
+        apply_input_path(&app, standard.0.clone(), &selected);
+        assert!(
+            !app.get_key_invalid(),
+            "the key chosen before fits the new file"
+        );
+        assert_eq!(app.get_status_err(), "");
+
+        apply_input_path(&app, post_quantum.0.clone(), &selected);
+        assert!(app.get_key_invalid());
+        apply_input_path(&app, dir.path().join("missing.fcr"), &selected);
+        assert!(
+            !app.get_key_invalid(),
+            "with no file selected, no key type is required"
+        );
+        assert_ne!(app.get_status_err(), "", "the failed pick is reported");
+
+        // A file type the form cannot name refuses no key.
+        assert_eq!(check_private_key_type("", KeyType::X25519), Ok(()));
     }
 
     /// The key type choice of Create key pair sets the kind of key pair the

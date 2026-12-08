@@ -291,11 +291,12 @@ Select a file or folder, choose the destination, and use one of the two tabs:
   password. **Create key pair** generates keys within the app; its **Key type**
   is **Standard** (X25519) or **Post-quantum** (X25519 and ML-KEM-768).
 
-Selecting an encrypted file switches to the appropriate decryption mode. For
+Selecting an encrypted file switches to the appropriate decryption mode and,
+for a file encrypted to a public key, says whether it is post-quantum. For
 encryption, the app suggests an output filename; **Choose** beside the output
 opens a Save As dialog. Selected key files are checked, and public-key
-fingerprints are displayed for verification. A strength indicator helps when
-choosing a password for encryption or a new private key.
+fingerprints are displayed for verification, with the key type. A strength
+indicator helps when choosing a password for encryption or a new private key.
 
 The app encrypts for one public-key recipient at a time. It can decrypt a file
 made for several recipients with any matching private key. Use the command

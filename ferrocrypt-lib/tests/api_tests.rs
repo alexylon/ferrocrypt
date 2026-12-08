@@ -11,8 +11,8 @@ use ferrocrypt::Passphrase;
 use ferrocrypt::{
     AuthenticatedRecipientModeKind, CryptoError, Decryptor, Encryptor, FormatDefect,
     HeaderReadLimits, InvalidKdfParams, KdfLimit, KdfParams, KeyPairGenerator, KeyReadLimits,
-    KeyType, MAGIC, MixingPolicy, PrivateKey, ProgressEvent, PublicKey, probe_recipient_mode,
-    probe_recipient_mode_with_limits,
+    KeyType, MAGIC, MixingPolicy, PrivateKey, ProgressEvent, PublicKey, probe_private_key_type,
+    probe_recipient_mode, probe_recipient_mode_with_limits,
 };
 use ferrocrypt_test_support::{
     TEST_FAST_KDF_MEM_COST, fast_keypair_generator, fast_passphrase_encryptor,
@@ -503,6 +503,46 @@ fn post_quantum_key_pairs_round_trip() {
             fs::read(decrypted.output_path).unwrap(),
             b"post-quantum payload"
         );
+    }
+}
+
+/// `Decryptor::open` reports the key type of a public-key file's recipients,
+/// and `probe_private_key_type` the same type for the private key that opens
+/// it.
+#[test]
+fn decryptor_and_private_key_report_the_same_key_type() {
+    let work = fresh_workspace("decryptor_key_type");
+    let input = work.join("data.txt");
+    fs::write(&input, b"key type payload").unwrap();
+
+    for (label, key_type) in [
+        ("x25519", KeyType::X25519),
+        ("post_quantum", KeyType::X25519MlKem768),
+    ] {
+        let keys = work.join(format!("keys-{label}"));
+        fs::create_dir_all(&keys).unwrap();
+        let kg = fast_keypair_generator(pass())
+            .key_type(key_type)
+            .write(&keys, |_| {})
+            .expect("keygen");
+        assert_eq!(
+            probe_private_key_type(&kg.private_key_path).expect("probe private key"),
+            key_type,
+            "{label}"
+        );
+
+        let out_dir = work.join(format!("out-{label}"));
+        fs::create_dir_all(&out_dir).unwrap();
+        let public_key = PublicKey::from_key_file(&kg.public_key_path).expect("read public key");
+        let fcr = Encryptor::with_public_key(public_key)
+            .write(&input, &out_dir, |_| {})
+            .expect("encrypt")
+            .output_path;
+
+        match Decryptor::open(&fcr).expect("open") {
+            Decryptor::PrivateKey(d) => assert_eq!(d.key_type(), key_type, "{label}"),
+            other => panic!("{label}: expected a private-key decryptor, got {other:?}"),
+        }
     }
 }
 

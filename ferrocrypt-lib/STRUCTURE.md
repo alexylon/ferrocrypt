@@ -231,6 +231,7 @@ It contains:
 - `escape_path_for_display`;
 - `validate_public_key_file`;
 - `validate_private_key_file`;
+- `probe_private_key_type` (the key type a `private.key` names; **not** a security claim);
 - compatibility shims retained by the public API.
 
 `api.rs` translates stable public value types into internal protocol inputs. It does not derive keys, compute MACs, parse recipient bodies, extract archives, or emit low-level protocol progress events directly.
@@ -831,7 +832,7 @@ It contains:
 - default filenames `public.key` and `private.key`;
 - the read both private-key readers start with (`read_private_key_bytes`): the staged read, with the wrapped secret clamped at the caller's cap.
 
-Key-file reads go through `fs/paths.rs::read_file_capped` (`public.key`, called by `key/public.rs`) and `fs/paths.rs::read_file_staged` (`private.key`, called by `key/files.rs::read_private_key_bytes`). Both private-key readers, the unlock in `recipient/native/mod.rs` and `api::validate_private_key_file`, start with `read_private_key_bytes` and then parse from `key/private.rs::PrivateKeyHeader::from_file_bytes`, which refuses a `public.key`. Write staging for generated key files is owned by `protocol.rs` key generation through the atomic-output helpers in `fs/atomic.rs`; nothing duplicates that behavior.
+Key-file reads go through `fs/paths.rs::read_file_capped` (`public.key`, called by `key/public.rs`) and `fs/paths.rs::read_file_staged` (`private.key`, called by `key/files.rs::read_private_key_bytes`). Both private-key readers, the unlock in `recipient/native/mod.rs` and `api::probe_private_key_type`, which `api::validate_private_key_file` calls, start with `read_private_key_bytes` and then parse from `key/private.rs::PrivateKeyHeader::from_file_bytes`, which refuses a `public.key`. Write staging for generated key files is owned by `protocol.rs` key generation through the atomic-output helpers in `fs/atomic.rs`; nothing duplicates that behavior.
 
 ---
 
@@ -1323,6 +1324,8 @@ impl PassphraseDecryptor {
 pub struct PrivateKeyDecryptor { /* opaque */ }
 
 impl PrivateKeyDecryptor {
+    pub fn key_type(&self) -> KeyType;
+
     pub fn kdf_limit(self, limit: KdfLimit) -> Self;
 
     pub fn key_read_limits(self, limits: KeyReadLimits) -> Self;
@@ -1454,6 +1457,8 @@ pub fn default_encrypted_filename(input_path: impl AsRef<Path>) -> Result<String
 pub fn escape_path_for_display(path: impl AsRef<Path>) -> String;
 
 pub fn validate_private_key_file(key_file: impl AsRef<Path>) -> Result<(), CryptoError>;
+
+pub fn probe_private_key_type(key_file: impl AsRef<Path>) -> Result<KeyType, CryptoError>;
 
 pub fn validate_public_key_file(key_file: impl AsRef<Path>) -> Result<(), CryptoError>;
 

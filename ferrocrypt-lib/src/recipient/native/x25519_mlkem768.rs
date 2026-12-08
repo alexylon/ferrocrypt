@@ -175,7 +175,9 @@ pub(crate) fn wrap(
     // its randomness. A small-order recipient value gives an all-zero
     // shared secret for every scalar, and X-Wing does not refuse one.
     let randomness = random_secret::<ENCAPSULATION_RANDOMNESS_SIZE>()?;
-    let ephemeral_scalar = x25519_part(randomness.as_slice()).ok_or_else(invalid_key)?;
+    let ephemeral_scalar = x25519_part(randomness.as_slice()).ok_or(
+        crate::error::internal_invariant!("encapsulation randomness too short"),
+    )?;
     let x25519_shared = StaticSecret::from(*ephemeral_scalar)
         .diffie_hellman(&X25519PublicKey::from(*recipient_x25519));
     if ct_eq_32(x25519_shared.as_bytes(), &[0u8; x25519::PUBLIC_KEY_SIZE]) {

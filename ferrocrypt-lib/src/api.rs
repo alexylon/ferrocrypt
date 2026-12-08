@@ -641,11 +641,10 @@ impl Decryptor {
         // Read the header as decryption does, with no magic shortcut, so a
         // file that is not a FerroCrypt file is reported in the `FORMAT.md`
         // §3.1 order: the length of the prefix before its magic.
-        let mode =
-            protocol::DecryptSession::from_file(file, header_read_limits.unwrap_or_default())?
-                .mode();
+        let session =
+            protocol::DecryptSession::from_file(file, header_read_limits.unwrap_or_default())?;
         let input = input.to_path_buf();
-        match mode {
+        match session.mode() {
             UnauthenticatedRecipientMode::Passphrase => Ok(Self::Passphrase(PassphraseDecryptor {
                 input,
                 kdf_limit: None,
@@ -655,6 +654,9 @@ impl Decryptor {
             })),
             UnauthenticatedRecipientMode::PublicKey => Ok(Self::PrivateKey(PrivateKeyDecryptor {
                 input,
+                key_type: session.key_type().ok_or(crate::error::internal_invariant!(
+                    "public-key file without a key type"
+                ))?,
                 kdf_limit: None,
                 key_read_limits: None,
                 archive_limits: None,
@@ -822,6 +824,7 @@ impl PassphraseDecryptor {
 #[non_exhaustive]
 pub struct PrivateKeyDecryptor {
     input: PathBuf,
+    key_type: KeyType,
     kdf_limit: Option<KdfLimit>,
     key_read_limits: Option<KeyReadLimits>,
     archive_limits: Option<ArchiveLimits>,
@@ -830,6 +833,18 @@ pub struct PrivateKeyDecryptor {
 }
 
 impl PrivateKeyDecryptor {
+    /// Key type of the file's recipients, as [`Decryptor::open`] read it from
+    /// the header: [`KeyType::X25519MlKem768`] for a post-quantum file. Only a
+    /// private key of this type can decrypt the file, because one file never
+    /// holds recipients of two key types.
+    ///
+    /// Like the variant itself, this is a structural reading of the header,
+    /// not a security claim: nothing is authenticated before
+    /// [`PrivateKeyDecryptor::decrypt`].
+    pub fn key_type(&self) -> KeyType {
+        self.key_type
+    }
+
     /// Sets the reader-side KDF resource policy for unlocking `private.key`.
     ///
     /// The policy caps Argon2id memory cost, time cost, lane count, and
@@ -1549,6 +1564,22 @@ pub fn escape_path_for_display(path: impl AsRef<Path>) -> String {
 /// the `FORMAT.md` §2.2 bounds. Returns [`CryptoError::UnsupportedKeyType`] for
 /// a well-formed private key of a key type this build does not support.
 pub fn validate_private_key_file(key_file: impl AsRef<Path>) -> Result<(), CryptoError> {
+    probe_private_key_type(key_file).map(|_| ())
+}
+
+/// Returns the key type a FerroCrypt `private.key` file names, after the
+/// checks [`validate_private_key_file`] makes. Does not require a passphrase.
+///
+/// **Not a security claim.** The type name is authenticated only when the key
+/// is unlocked, so a modified file can name a type it was not sealed with; its
+/// unlock then fails. Use it for hints, such as telling before a passphrase is
+/// asked for that the key cannot open a file whose
+/// [`PrivateKeyDecryptor::key_type`] differs.
+///
+/// # Errors
+///
+/// The same as [`validate_private_key_file`].
+pub fn probe_private_key_type(key_file: impl AsRef<Path>) -> Result<KeyType, CryptoError> {
     // Validation applies no resource policy, so the read admits the largest
     // wrapped secret the format allows.
     let data = crate::key::files::read_private_key_bytes(

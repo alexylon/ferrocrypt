@@ -155,10 +155,10 @@ pub(crate) fn open_key_file(
     }
 }
 
-/// Validates the structural shape of a `private.key` file. Does not
-/// attempt to decrypt or derive any keys. Used by
-/// [`crate::validate_private_key_file`] and re-exported via
-/// `fuzz_exports` for the fuzz harness.
+/// Validates the structural shape of a `private.key` file and returns the key
+/// type it names. Does not attempt to decrypt or derive any keys. Used by
+/// [`crate::validate_private_key_file`] and [`crate::probe_private_key_type`],
+/// and re-exported via `fuzz_exports` for the fuzz harness.
 ///
 /// Checks, in order (the first three are made by
 /// `PrivateKeyHeader::from_file_bytes`, which the unlock also starts with):
@@ -183,7 +183,7 @@ pub(crate) fn open_key_file(
 /// Does NOT validate `ext_bytes` TLV canonicity. TLV canonicity runs
 /// only after AEAD-AAD authentication, which structural validation by
 /// definition does not perform.
-pub fn validate_private_key_shape(data: &[u8]) -> Result<(), CryptoError> {
+pub fn validate_private_key_shape(data: &[u8]) -> Result<KeyType, CryptoError> {
     use crate::key::private::{
         PRIVATE_KEY_HEADER_FIXED_SIZE, PrivateKeyHeader, check_total_file_size,
     };
@@ -218,7 +218,7 @@ pub fn validate_private_key_shape(data: &[u8]) -> Result<(), CryptoError> {
         ));
     }
 
-    Ok(())
+    Ok(key_type)
 }
 
 #[cfg(test)]
@@ -239,14 +239,19 @@ mod tests {
         .unwrap()
     }
 
-    /// The shape check takes the public-key size from the key type the file
-    /// names, so each type's size under the other type's name is malformed.
+    /// The shape check returns the key type the file names and takes the
+    /// public-key size from it, so each type's size under the other type's
+    /// name is malformed.
     #[test]
     fn shape_check_uses_the_sizes_of_the_named_key_type() {
         let types = [KeyType::X25519, KeyType::X25519MlKem768];
         for key_type in types {
-            validate_private_key_shape(&sealed(key_type.type_name(), key_type.public_key_size()))
-                .unwrap();
+            let named = validate_private_key_shape(&sealed(
+                key_type.type_name(),
+                key_type.public_key_size(),
+            ))
+            .unwrap();
+            assert_eq!(named, key_type);
         }
 
         for (named, sized) in [(types[0], types[1]), (types[1], types[0])] {

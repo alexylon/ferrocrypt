@@ -476,6 +476,16 @@ impl DecryptSession {
     pub(crate) fn mode(&self) -> UnauthenticatedRecipientMode {
         self.mode
     }
+
+    /// Key type of the file's public-key recipients, or `None` for a
+    /// passphrase file. The mixing rules allow recipients of only one key
+    /// type in a file, so the first one names them all.
+    pub(crate) fn key_type(&self) -> Option<crate::KeyType> {
+        self.parsed.recipient_entries.iter().find_map(|entry| {
+            NativeRecipientType::from_type_name(&entry.type_name)
+                .and_then(crate::KeyType::from_recipient_type)
+        })
+    }
 }
 
 /// Opens `input_path` as a [`DecryptSession`] and decrypts it. Callers that

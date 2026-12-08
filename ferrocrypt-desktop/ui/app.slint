@@ -522,11 +522,16 @@ export component AppWindow inherits Window {
     // Why the source, which opens like an encrypted file, cannot be decrypted;
     // empty for any other source. The Rust side turns it into a warning.
     in-out property <string> input-reason;
+    // The key type of the source's recipients, in words such as
+    // "post-quantum"; empty unless the source is a public-key file.
+    in-out property <string> input-key-type;
     in-out property <int> password-strength: 0;
     in-out property <string> key-fingerprint;
     // `key-fingerprint` as shown: the Rust side adds a line break opportunity
     // halfway through it.
     in-out property <string> key-fingerprint-display;
+    // The key type of the selected public key, in words; empty without one.
+    in-out property <string> public-key-type;
     in-out property <bool> key-invalid: false;
 
     // ── Derived ─────────────────────────────────────────────────────────
@@ -698,8 +703,8 @@ export component AppWindow inherits Window {
                 height: Theme.row-spacing;
             }
 
-            Text {
-                text: mode == Mode.passphrase-encrypt || mode == Mode.passphrase-decrypt ? "Encrypt and decrypt with a password" : mode == Mode.keygen ? "Generate a key pair" : "Encrypt with a public key, decrypt with a private key";
+            mode-hint := Text {
+                text: mode == Mode.passphrase-encrypt || mode == Mode.passphrase-decrypt ? "Encrypt and decrypt with a password" : mode == Mode.keygen ? "Generate a key pair" : mode == Mode.recipient-decrypt && input-key-type != "" ? "Decrypt a file with a " + input-key-type + " private key" : mode == Mode.recipient-encrypt && input-path != "" && public-key-type != "" ? "Encrypt with a " + public-key-type + " public key" : "Encrypt with a public key, decrypt with a private key";
                 color: Theme.text-dim;
                 font-size: Theme.font-body;
                 horizontal-alignment: center;
@@ -987,8 +992,8 @@ export component AppWindow inherits Window {
                     spacing: 0px;
                     FieldGap { }
 
-                    Text {
-                        text: "Fingerprint";
+                    fp-label := Text {
+                        text: public-key-type != "" ? "Fingerprint of the " + public-key-type + " key" : "Fingerprint";
                         color: Theme.text-secondary;
                         font-size: Theme.font-body;
                     }

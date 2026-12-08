@@ -71,6 +71,17 @@ impl KeyType {
         }
     }
 
+    /// Key type whose public key encrypts to `native`, or `None` for a
+    /// recipient type no key pair opens. The match names every native type,
+    /// so a new one cannot be left out.
+    pub(crate) const fn from_recipient_type(native: NativeRecipientType) -> Option<Self> {
+        match native {
+            NativeRecipientType::Argon2id => None,
+            NativeRecipientType::X25519 => Some(Self::X25519),
+            NativeRecipientType::X25519MlKem768 => Some(Self::X25519MlKem768),
+        }
+    }
+
     /// Native recipient type the public key encrypts to.
     pub(crate) const fn recipient_type(self) -> NativeRecipientType {
         match self {
@@ -105,8 +116,9 @@ impl KeyType {
 mod tests {
     use super::*;
 
-    /// Every key type round-trips through its type name, names a
-    /// public-key recipient, and the default stays the classical one.
+    /// Every key type round-trips through its type name and its recipient
+    /// type, names a public-key recipient, and the default stays the
+    /// classical one.
     #[test]
     fn key_types_round_trip_through_their_type_names() {
         for key_type in [KeyType::X25519, KeyType::X25519MlKem768] {
@@ -115,11 +127,19 @@ mod tests {
                 Some(key_type)
             );
             assert_eq!(
+                KeyType::from_recipient_type(key_type.recipient_type()),
+                Some(key_type)
+            );
+            assert_eq!(
                 key_type.recipient_type().recipient_mode(),
                 crate::UnauthenticatedRecipientMode::PublicKey
             );
         }
         assert_eq!(KeyType::from_type_name("argon2id"), None);
+        assert_eq!(
+            KeyType::from_recipient_type(NativeRecipientType::Argon2id),
+            None
+        );
         assert_eq!(KeyType::default(), KeyType::X25519);
     }
 }

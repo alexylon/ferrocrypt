@@ -127,6 +127,12 @@ The tag starts `.github/workflows/release.yml`, which:
    both snaps to the Snap Store, released to `stable`, or to `beta` for a
    version with a suffix.
 
+The push of the release commit to `main` runs no checks of its own: the
+`release-commit` job in `rust.yml` sees that a release tag names the commit and
+skips the rest, because `release.yml` runs the same checks on it. Two full runs
+at once would start every macOS job twice and leave the release waiting for
+macOS runners.
+
 Nothing is published unless every check has passed. crates.io and the GitHub
 release also wait for every build except the snaps, which they do not
 include; a failed snap build holds back only the Snap Store upload.
@@ -264,6 +270,10 @@ In the release workflow, after the push:
 - A job failed because of a temporary problem, such as a download that timed
   out: open the run on the Actions page and choose to re-run the failed jobs.
   GitHub allows this for 30 days after the run started.
+- A `verify` job was cancelled while it waited for a runner: open the run, and
+  under **Re-run jobs** choose **Re-run all jobs**. For the 0.5.0 release,
+  re-running the failed jobs left two cancelled macOS jobs as they were, and
+  publishing was skipped again.
 - A check, the version check, the packaging, or a build other than a snap
   failed for a real reason: nothing was published. Fix it in a new commit,
   push it, and move the tag to it. Pushing the moved tag starts the workflow

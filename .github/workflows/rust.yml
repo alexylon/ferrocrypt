@@ -13,7 +13,33 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # A release pushes its commit to the branch and its tag at once, and
+  # release.yml runs this whole suite on that commit. Running it for the branch
+  # push too starts every macOS job twice at the same moment, and the release's
+  # jobs then wait for macOS runners until they are cancelled. So a branch push
+  # of a commit that a release tag names runs nothing else here; release.yml
+  # tests it. A call from release.yml is a tag push and always runs.
+  release-commit:
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - id: check
+        env:
+          IS_BRANCH_PUSH: ${{ github.event_name == 'push' && github.ref_type == 'branch' }}
+        run: |
+          skip=false
+          if [ "$IS_BRANCH_PUSH" = true ] &&
+              git ls-remote --tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" |
+              grep -Eq "^$GITHUB_SHA[[:space:]]+refs/tags/v"; then
+            skip=true
+            echo "::notice::A release tag names this commit; release.yml tests it."
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: release-commit
+    if: needs.release-commit.outputs.skip != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -81,6 +107,8 @@ jobs:
   # coverage rather than a reduced version of it; see the comment there
   # for what each `--skip` excludes and for every copy of the skip list.
   musl:
+    needs: release-commit
+    if: needs.release-commit.outputs.skip != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -111,6 +139,8 @@ jobs:
             --skip round_trip_file_larger_than_4gib
 
   msrv:
+    needs: release-commit
+    if: needs.release-commit.outputs.skip != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -137,6 +167,8 @@ jobs:
   # wins). The library's MSRV is 1.87, so the CLI gets its own lane on its own
   # toolchain — the `msrv` job above builds only the library on 1.87.
   msrv-cli:
+    needs: release-commit
+    if: needs.release-commit.outputs.skip != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -158,6 +190,8 @@ jobs:
         run: cargo test -p ferrocrypt-cli --verbose
 
   fmt:
+    needs: release-commit
+    if: needs.release-commit.outputs.skip != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -172,6 +206,8 @@ jobs:
         run: cargo fmt --all -- --check
 
   terminology:
+    needs: release-commit
+    if: needs.release-commit.outputs.skip != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -183,6 +219,8 @@ jobs:
   # checks it: Python standard library only, no FerroCrypt code involved.
   # The corpus replay itself runs in the workspace test job.
   wire-corpus:
+    needs: release-commit
+    if: needs.release-commit.outputs.skip != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -194,6 +232,8 @@ jobs:
         run: python3 ferrocrypt-lib/testvectors/wire/tools/test_verify_manifests.py
 
   doc:
+    needs: release-commit
+    if: needs.release-commit.outputs.skip != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -219,6 +259,8 @@ jobs:
           cargo doc --workspace --no-deps --exclude ferrocrypt-cli
 
   clippy:
+    needs: release-commit
+    if: needs.release-commit.outputs.skip != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -243,6 +285,8 @@ jobs:
         run: cargo clippy --package ferrocrypt --features unstable-fuzzing --all-targets -- -D warnings
 
   audit:
+    needs: release-commit
+    if: needs.release-commit.outputs.skip != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -269,6 +313,8 @@ jobs:
           --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195
 
   vet:
+    needs: release-commit
+    if: needs.release-commit.outputs.skip != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -301,6 +347,8 @@ jobs:
   # why the tag comparison exists. The day 0.3.0 ships, this baseline
   # becomes 0.3.0 and any unannounced API break fails here too.
   semver:
+    needs: release-commit
+    if: needs.release-commit.outputs.skip != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -357,6 +405,8 @@ jobs:
         run: cargo semver-checks --package ferrocrypt --baseline-version "$SEMVER_BASELINE"
 
   desktop:
+    needs: release-commit
+    if: needs.release-commit.outputs.skip != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -407,6 +457,8 @@ jobs:
         run: cargo test --verbose -- --test-threads=1
 
   fuzz:
+    needs: release-commit
+    if: needs.release-commit.outputs.skip != 'true'
     uses: ./.github/workflows/fuzz.yml
     with:
       # 20s/target on PR. libfuzzer-mutator's discovery curve flattens
@@ -424,6 +476,8 @@ jobs:
   # retain compatibility and hardening coverage elsewhere; a lane's
   # presence does not expand the strong set in THREAT_MODEL.md.
   fs_matrix:
+    needs: release-commit
+    if: needs.release-commit.outputs.skip != 'true'
     strategy:
       fail-fast: false
       matrix:

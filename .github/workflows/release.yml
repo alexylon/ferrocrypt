@@ -300,37 +300,15 @@ jobs:
       # macOS / Linux desktop bundling via cargo-bundle (.app / .deb).
       # Windows uses cargo-wix instead (separate step below), because
       # cargo-bundle's MSI support is still experimental.
-      - name: Bundle Desktop (macOS/Linux)
-        if: runner.os != 'Windows' && !matrix.cli_only
+      - name: Bundle Desktop (Linux)
+        if: runner.os == 'Linux' && !matrix.cli_only
         working-directory: ferrocrypt-desktop
         run: cargo bundle --release --target ${{ matrix.target }}
 
-      # cargo bundle makes the app's icon from the Linux package's PNG. Replace
-      # it with the macOS icon from ferrocrypt-desktop/assets/app-icon:
-      # Assets.car, both looks, under the name Info.plist.ext gives it, and
-      # FerroCrypt.icns under cargo-bundle's CFBundleIconFile. The checks stop
-      # the release if either key no longer names its file.
-      - name: Add the macOS icon (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          app="ferrocrypt-desktop/target/${{ matrix.target }}/release/bundle/osx/FerroCrypt.app"
-          plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$app/Contents/Info.plist"; }
-          test "$(plist CFBundleIconName)" = FerroCrypt
-          test "$(plist CFBundleIconFile)" = FerroCrypt.icns
-          cp ferrocrypt-desktop/assets/app-icon/Assets.car \
-            ferrocrypt-desktop/assets/app-icon/FerroCrypt.icns "$app/Contents/Resources/"
-
-      # cargo bundle leaves the .app with a linker-injected ad-hoc signature
-      # whose CodeDirectory claims to seal bundle resources but doesn't, so
-      # macOS refuses it with "damaged" instead of the usual "unidentified
-      # developer" prompt. Re-sign ad-hoc to seal resources properly; users
-      # then get the standard Open Anyway flow via Privacy & Security.
-      # Proper Developer ID + notarization is the longer-term fix.
-      - name: Re-sign Desktop (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          codesign --force --deep --sign - \
-            ferrocrypt-desktop/target/${{ matrix.target }}/release/bundle/osx/FerroCrypt.app
+      # Also adds the macOS icon, with its dark look, and signs the app again.
+      - name: Bundle Desktop (macOS)
+        if: runner.os == 'macOS' && !matrix.cli_only
+        run: scripts/bundle_macos_app.sh --target ${{ matrix.target }}
 
       # Windows desktop bundling via cargo-wix (uses the WiX Toolset 3 that's
       # pre-installed on GitHub windows-latest runners). The WiX project lives

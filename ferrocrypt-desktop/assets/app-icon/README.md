@@ -63,9 +63,10 @@ narrows to a point. `scripts/make_icon_layers.py` holds these values and draws t
 | `ferrocrypt-dark-512.png` | the macOS icon's dark look, the tile alone, edge to edge: a preview, which nothing ships |
 | `FerroCrypt.rc` | puts `FerroCrypt.ico` into the Windows executable; `build.rs` compiles it |
 
-cargo-bundle makes the macOS app's icon from `ferrocrypt-light-512.png`; the release workflow
-then copies `Assets.car` and `FerroCrypt.icns` into `FerroCrypt.app/Contents/Resources`, the
-`.icns` over the one cargo-bundle made. The Windows installer (`wix/main.wxs`) shows
+cargo-bundle makes the macOS app's icon from `ferrocrypt-light-512.png`;
+`scripts/bundle_macos_app.sh`, which the release workflow runs, then copies `Assets.car` and
+`FerroCrypt.icns` into `FerroCrypt.app/Contents/Resources`, the `.icns` over the one
+cargo-bundle made. The Windows installer (`wix/main.wxs`) shows
 `FerroCrypt.ico` in the list of installed apps. `src/app_icon.rs` checks these files, and that
 the flat ones were drawn from the artwork as it is now.
 

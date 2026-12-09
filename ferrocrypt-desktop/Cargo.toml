@@ -70,8 +70,8 @@ eula = false
 [package.metadata.bundle]
 name = "FerroCrypt"
 identifier = "app.ferrocrypt"
-# The Linux package's icon. On macOS the release workflow replaces the icon
-# cargo-bundle makes from it with assets/app-icon's Assets.car and .icns.
+# The Linux package's icon. On macOS, scripts/bundle_macos_app.sh replaces the
+# icon cargo-bundle makes from it with assets/app-icon's Assets.car and .icns.
 icon = ["assets/app-icon/ferrocrypt-light-512.png"]
 # The binary embeds the Inter font, whose license must ship with each copy.
 resources = ["fonts/OFL.txt"]

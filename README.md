@@ -485,11 +485,9 @@ Run the commands for your platform from `ferrocrypt-desktop`. The packaging tool
 also builds the binary.
 
 ```bash
-# macOS: target/release/bundle/osx/FerroCrypt.app
+# macOS: target/release/bundle/osx/FerroCrypt.app; --install also puts it in /Applications
 cargo install cargo-bundle --version 0.11.0 --locked
-cargo bundle --release --format osx
-cp assets/app-icon/Assets.car assets/app-icon/FerroCrypt.icns target/release/bundle/osx/FerroCrypt.app/Contents/Resources/
-codesign --force --deep --sign - target/release/bundle/osx/FerroCrypt.app
+../scripts/bundle_macos_app.sh --install
 
 # Debian/Ubuntu: target/release/bundle/deb/*.deb; cargo-bundle needs OpenSSL
 sudo apt install libssl-dev

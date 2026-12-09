@@ -78,9 +78,9 @@ SPEC = {
 
 COLOURS = {
     # The tile, as set in Icon Composer, top to bottom. Icon Composer eases its
-    # gradients, so a quarter of the way down the light tile it draws #33446C.
-    "tile_light": ("#354D7B", "#14213B"),
-    "tile_dark": ("#1D2A45", "#090F1B"),
+    # gradients, so a quarter of the way down the light tile it draws #3C537E.
+    "tile_light": ("#425B8A", "#202D49"),
+    "tile_dark": ("#293753", "#141A27"),
     "rim": ("#F4F7FB", "#A2AEBF"),  # steel, light at the top
     "panel": ("#1B2840", "#0A1221"),  # darker than the tile, so the shield looks set into it
     "key": ("#8DF1FF", "#10BDDA"),

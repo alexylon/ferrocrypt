@@ -22,8 +22,8 @@ Needs shapely:
 
     uv run --no-project --with shapely python3 scripts/make_icon_layers.py
 
-Then run scripts/make_icons.sh, which builds every other icon file from the
-document.
+Then run scripts/make_icons.sh, which builds the macOS icon from the document,
+and scripts/make_flat_icons.py, which draws the flat icon Linux and Windows show.
 """
 
 import csv

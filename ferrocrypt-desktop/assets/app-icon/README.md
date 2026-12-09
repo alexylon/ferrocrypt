@@ -4,10 +4,13 @@ A **steel shield with a cyan keyhole on a navy tile**. The shield's top is the t
 scaled down to the shield's width, so its upper corners curve exactly as the tile's do. Its sides
 run straight down, then curve in to a rounded point. The rim is one band of steel, light at the
 top; inside it, a panel of darker navy than the tile makes the shield look set into it, and the
-keyhole sits in that panel with a soft cyan glow behind it. The rim and the keyhole are macOS
+keyhole sits in that panel with a soft cyan glow behind it. On macOS the rim and the keyhole are
 glass, solid, not see-through: the system lights their edges and gives them a shadow, neutral
 under the rim and cyan under the keyhole, where it reads as a glow. In the dark look only the tile
 changes, to a deeper navy. macOS shows the look that matches its icon style.
+
+Linux and Windows show the icon flat, as icons there usually are: the light look's tile and the
+same layers, drawn as they are, without the glass's light and shadows.
 
 ## Palette
 
@@ -54,28 +57,31 @@ narrows to a point. `scripts/make_icon_layers.py` holds these values and draws t
 | `Assets.car` | the macOS icon in both looks, compiled from `FerroCrypt.icon` |
 | `FerroCrypt.icns` | the light look on Apple's icon grid, 16 to 1024 px, in Display P3, for systems that do not read `Assets.car` |
 | `Info.plist.ext` | `CFBundleIconName`, which cargo-bundle adds to the app's `Info.plist` |
-| `ferrocrypt-light-512.png` | the light look, the tile alone, edge to edge, in sRGB: the Linux package's icon, the snap's icon, and the icon on the README banner |
+| `ferrocrypt-light-512.png` | the flat icon, the tile alone, edge to edge, in sRGB: the Linux package's icon, the snap's icon, and the icon on the README banner |
 | `ferrocrypt-light-256.png` | the same at 256 px: the window's icon, which `ui/app.slint` sets, for the title bar and the taskbar on Windows and on X11 |
-| `ferrocrypt-dark-512.png` | the dark look, drawn as the light one is: a preview, which nothing ships |
-| `FerroCrypt.ico` | the light look, the tile alone, at 16 to 256 px, each size drawn on its own: the Windows icon |
+| `FerroCrypt.ico` | the flat icon at 16 to 256 px: the Windows icon |
+| `ferrocrypt-dark-512.png` | the macOS icon's dark look, the tile alone, edge to edge: a preview, which nothing ships |
 | `FerroCrypt.rc` | puts `FerroCrypt.ico` into the Windows executable; `build.rs` compiles it |
 
 cargo-bundle makes the macOS app's icon from `ferrocrypt-light-512.png`; the release workflow
 then copies `Assets.car` and `FerroCrypt.icns` into `FerroCrypt.app/Contents/Resources`, the
 `.icns` over the one cargo-bundle made. The Windows installer (`wix/main.wxs`) shows
-`FerroCrypt.ico` in the list of installed apps. `src/app_icon.rs` checks these files.
+`FerroCrypt.ico` in the list of installed apps. `src/app_icon.rs` checks these files, and that
+the flat ones were drawn from the artwork as it is now.
 
 ## Regenerate
 
-On macOS with Xcode, from the repository's root:
+From the repository's root:
 
 1. To change a tile, edit `FerroCrypt.icon/icon.json`, by hand or in Icon Composer. To change the
    shield, the keyhole or their colours, edit the values at the top of
    `scripts/make_icon_layers.py` and run it; it writes the whole document again, `icon.json`
    included: `uv run --no-project --with shapely python3 scripts/make_icon_layers.py`.
-2. Run `scripts/make_icons.sh`. It compiles `Assets.car` with `actool` and draws the `.icns`, the
-   `.ico` and the PNGs with Icon Composer's renderer in macOS 26's style, as the Dock and the
-   Finder show the icon.
-3. Run `python3 scripts/make_banners.py`, which puts the new icon on the banners.
+2. On macOS with Xcode, run `scripts/make_icons.sh`. It compiles `Assets.car` with `actool` and
+   draws the `.icns` and the dark preview with Icon Composer's renderer in macOS 26's style, as
+   the Dock and the Finder show the icon.
+3. On any system, run `uv run --no-project --with pillow python3 scripts/make_flat_icons.py`. It
+   draws the flat PNGs and the `.ico` from the same document.
+4. Run `python3 scripts/make_banners.py`, which puts the new icon on the banners.
 
 Original artwork made for FerroCrypt, licensed like the rest of the repository (GPL-3.0-only).

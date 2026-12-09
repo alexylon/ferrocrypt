@@ -7,4 +7,7 @@ ferrocrypt-lib/testvectors/** -text
 
 # The app icon's files, byte for byte: a desktop test compares a line break in
 # Info.plist.ext, and the Icon Composer layers are what Assets.car was built from.
+# The flat icons carry a fingerprint of the layers and the tile's corner, which
+# the same test compares.
 ferrocrypt-desktop/assets/app-icon/** -text
+scripts/macos_26_tile_corner.csv -text

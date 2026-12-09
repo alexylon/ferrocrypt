@@ -1,9 +1,10 @@
-//! Checks on the app icon's files in `assets/app-icon`, which
-//! `scripts/make_icons.sh` builds from the Icon Composer document
-//! `FerroCrypt.icon`. The macOS bundle carries `Assets.car` and
-//! `FerroCrypt.icns`, the Linux package and the snap carry
-//! `ferrocrypt-light-512.png`, the Windows executable and installer carry
-//! `FerroCrypt.ico`, and the window sets `ferrocrypt-light-256.png`.
+//! Checks on the app icon's files in `assets/app-icon`, all made from the Icon
+//! Composer document `FerroCrypt.icon`. `scripts/make_icons.sh` compiles the
+//! glass icon the macOS bundle carries, `Assets.car` and `FerroCrypt.icns`.
+//! `scripts/make_flat_icons.py` draws the flat icon Linux and Windows show:
+//! `ferrocrypt-light-512.png`, which the Linux package and the snap carry,
+//! `FerroCrypt.ico`, which the Windows executable and installer carry, and
+//! `ferrocrypt-light-256.png`, which the window sets.
 
 const ICNS: &[u8] = include_bytes!("../assets/app-icon/FerroCrypt.icns");
 const CAR: &[u8] = include_bytes!("../assets/app-icon/Assets.car");
@@ -18,6 +19,7 @@ const PLIST_EXT: &str = include_str!("../assets/app-icon/Info.plist.ext");
 const LINUX_PNG: &[u8] = include_bytes!("../assets/app-icon/ferrocrypt-light-512.png");
 const WINDOW_PNG: &[u8] = include_bytes!("../assets/app-icon/ferrocrypt-light-256.png");
 const ICO: &[u8] = include_bytes!("../assets/app-icon/FerroCrypt.ico");
+const TILE_CORNER: &[u8] = include_bytes!("../../scripts/macos_26_tile_corner.csv");
 /// The icon's name in the asset catalog: the document's, without `.icon`.
 const ICON_NAME: &str = "FerroCrypt";
 
@@ -149,6 +151,38 @@ fn the_layers_are_filled_outlines() {
 fn the_linux_and_window_icons_are_srgb_pngs_of_their_sizes() {
     assert_srgb_png(LINUX_PNG, 512, "ferrocrypt-light-512.png");
     assert_srgb_png(WINDOW_PNG, 256, "ferrocrypt-light-256.png");
+}
+
+/// The flat icons are drawn from the artwork as it is now: each PNG carries
+/// the fingerprint `scripts/make_flat_icons.py` takes of the files it draws
+/// from (FNV-1a, 64 bits, over `icon.json`, the layers in the order of
+/// `LAYERS`, and the tile's corner), so artwork changed without drawing them
+/// again fails here.
+#[test]
+fn the_flat_icons_are_drawn_from_the_current_artwork() {
+    const KEY: &str = "FerroCrypt-artwork";
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+    let sources = [DOCUMENT.as_bytes()]
+        .into_iter()
+        .chain(LAYERS.iter().map(|layer| layer.as_bytes()))
+        .chain([TILE_CORNER]);
+    let hash = sources.flatten().fold(FNV_OFFSET, |h, &byte| {
+        (h ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
+    });
+    let chunk = format!("tEXt{KEY}\0{hash:016x}");
+
+    for (name, file) in [
+        ("ferrocrypt-light-512.png", LINUX_PNG),
+        ("ferrocrypt-light-256.png", WINDOW_PNG),
+        ("FerroCrypt.ico", ICO),
+    ] {
+        assert!(
+            contains(file, chunk.as_bytes()),
+            "{name} was drawn from other artwork: run scripts/make_flat_icons.py"
+        );
+    }
 }
 
 /// The Windows icon: a whole `.ico` file whose images are sRGB PNGs, with the

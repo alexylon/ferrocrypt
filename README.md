@@ -441,8 +441,8 @@ Releases before the 0.3.0 series use incompatible file and key formats. Decrypt
 older data with the release that created it, then re-encrypt it with the current
 release. See the [changelog](https://github.com/alexylon/ferrocrypt/blob/main/CHANGELOG.md) for migration and release details.
 
-The Rust API is pre-1.0: patch releases such as `0.4.x` preserve it; a minor
-release such as `0.5.0` may change it. Stored-file compatibility is a separate
+The Rust API is pre-1.0: patch releases such as `0.5.x` preserve it; a minor
+release such as `0.6.0` may change it. Stored-file compatibility is a separate
 promise. The minimum Rust versions stated above are checked in CI and may rise
 in a later release when a dependency or language change requires it.
 

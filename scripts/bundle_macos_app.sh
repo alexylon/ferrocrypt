@@ -79,18 +79,25 @@ if ! $install; then
 fi
 
 dest="$INSTALL_DIR/$NAME.app"
-# A copy that is running would go on running the old binary.
-if pgrep -qf "^$dest/Contents/MacOS/"; then
+id="$(plist "$app" CFBundleIdentifier)"
+# A copy that is running, from wherever macOS started it, would go on running
+# the old binary.
+if [ -n "$(lsappinfo find bundleid="$id")" ]; then
   fail "quit $NAME, then run this again"
 fi
 
 if [ -e "$dest" ]; then
   installed_id="$(plist "$dest" CFBundleIdentifier 2>/dev/null || true)"
-  [ "$installed_id" = "$(plist "$app" CFBundleIdentifier)" ] || fail "$dest is another app; it was left as it is"
+  [ "$installed_id" = "$id" ] || fail "$dest is another app; it was left as it is"
 fi
 
+# Copied beside the installed app first, so a failed copy leaves that app as it is.
+staged="$INSTALL_DIR/.$NAME.app.new"
+rm -rf "$staged"
+ditto "$app" "$staged"
 rm -rf "$dest"
-ditto "$app" "$dest"
+mv "$staged" "$dest"
+
 # The Finder keeps an app's old icon until the app is registered again.
 "$LSREGISTER" -f "$dest"
 echo "Installed $dest"

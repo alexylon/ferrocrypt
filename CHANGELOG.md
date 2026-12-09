@@ -4,6 +4,8 @@ All notable changes to FerroCrypt are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-09
+
 ### Added
 - **Key pairs can now be post-quantum: `x25519-mlkem768`, the X-Wing combination of ML-KEM-768 and X25519.** A file encrypted to such a key stays secret unless both algorithms are broken, so files recorded today stay safe from a future quantum computer. Create one with `ferrocrypt keygen -t x25519-mlkem768`, or in the library with `KeyPairGenerator::key_type(KeyType::X25519MlKem768)`; X25519 stays the default. Its public key is a recipient string of 2,017 characters. `FORMAT.md` §2.5 and §4.3 specify it, and FerroCrypt 0.4.1 and earlier cannot read these keys or the files encrypted to them. One file cannot have both kinds of recipient: `Encryptor::with_public_keys` refuses an X25519 key beside a post-quantum one with `CryptoError::IncompatibleRecipients`, because the X25519 recipient would undo the post-quantum protection.
 - **The desktop app shows whether a key or an encrypted file is post-quantum.** The line under the tabs names the key type of the public key a file is encrypted to, or of the encrypted file selected for decryption with a private key, and so does the label of the public key's fingerprint. A private key of the other type is refused when it is chosen.

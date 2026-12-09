@@ -1464,7 +1464,7 @@ dependencies = [
 
 [[package]]
 name = "ferrocrypt"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "argon2",
  "bech32",
@@ -1488,7 +1488,7 @@ dependencies = [
 
 [[package]]
 name = "ferrocrypt-desktop"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "arboard",
  "embed-resource",
@@ -1504,7 +1504,7 @@ dependencies = [
 
 [[package]]
 name = "ferrocrypt-test-support"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "ferrocrypt",
  "sha3 0.11.0",

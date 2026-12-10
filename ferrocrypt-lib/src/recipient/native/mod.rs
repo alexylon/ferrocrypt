@@ -34,6 +34,25 @@ use crate::key::private::OpenedPrivateKey;
 use crate::key::public::PublicKeyMaterial;
 use crate::passphrase::Passphrase;
 
+/// The error both public-key schemes' `wrap` return for a recipient public
+/// key they cannot encrypt to: one that breaks the `FORMAT.md` §2.4 or §2.5
+/// rules, or whose X25519 value gives an all-zero shared secret. Every
+/// `PublicKey` ingress already refuses the first kind, so this reaches a
+/// caller only for the second.
+pub(crate) fn invalid_recipient_public_key() -> CryptoError {
+    CryptoError::InvalidInput("Invalid recipient public key".to_string())
+}
+
+/// `body` as the fixed-length body of a native recipient type. The
+/// `FORMAT.md` §3.7 classification has already checked the length, so a
+/// wrong one here is a backstop and reports a malformed entry.
+pub(crate) fn fixed_body<const BODY_LENGTH: usize>(
+    body: &[u8],
+) -> Result<&[u8; BODY_LENGTH], CryptoError> {
+    body.try_into()
+        .map_err(|_| CryptoError::InvalidFormat(FormatDefect::MalformedRecipientEntry))
+}
+
 /// Secret and public material of a freshly generated key pair.
 pub(crate) struct GeneratedKeyPair {
     pub secret: Zeroizing<Vec<u8>>,
@@ -67,7 +86,7 @@ impl OpenedKeyFile {
     /// against the secret (`FORMAT.md` §8).
     pub(crate) fn into_public_material(self) -> PublicKeyMaterial {
         match self {
-            Self::X25519(opened) => PublicKeyMaterial::X25519(opened.public),
+            Self::X25519(opened) => PublicKeyMaterial::X25519(*opened.public),
             Self::X25519MlKem768(opened) => PublicKeyMaterial::X25519MlKem768(opened.public),
         }
     }
@@ -153,6 +172,55 @@ pub(crate) fn open_key_file(
             type_name: opened.type_name,
         }),
     }
+}
+
+/// Both halves of an unlocked `private.key` that [`check_opened_key_pair`]
+/// has checked against each other.
+pub(crate) struct CheckedKeyPair<const SECRET_SIZE: usize, const PUBLIC_SIZE: usize> {
+    pub secret: Zeroizing<[u8; SECRET_SIZE]>,
+    pub public: Box<[u8; PUBLIC_SIZE]>,
+}
+
+/// Applies the `FORMAT.md` §8 rules every native key type shares to an
+/// unlocked `private.key`: it names `key_type`, its `public_material` is
+/// `PUBLIC_SIZE` bytes and its `secret_material` `SECRET_SIZE` bytes, and
+/// the stored public key is the one `public_key_from_secret` computes. AEAD
+/// authentication cannot catch a writer that sealed a secret with a public
+/// key it does not yield; this check does, before the secret is ever used.
+///
+/// # Errors
+///
+/// - [`CryptoError::UnsupportedKeyType`] when the key is of another type.
+/// - [`FormatDefect::MalformedPrivateKey`] for a wrong length of either
+///   half, or a stored public key the secret does not yield.
+pub(crate) fn check_opened_key_pair<const SECRET_SIZE: usize, const PUBLIC_SIZE: usize>(
+    opened: OpenedPrivateKey,
+    key_type: KeyType,
+    public_key_from_secret: impl FnOnce(&[u8; SECRET_SIZE]) -> [u8; PUBLIC_SIZE],
+) -> Result<CheckedKeyPair<SECRET_SIZE, PUBLIC_SIZE>, CryptoError> {
+    if opened.type_name != key_type.type_name() {
+        return Err(CryptoError::UnsupportedKeyType {
+            type_name: opened.type_name,
+        });
+    }
+
+    let malformed = || CryptoError::InvalidFormat(FormatDefect::MalformedPrivateKey);
+    let public: Box<[u8; PUBLIC_SIZE]> = opened
+        .public_material
+        .into_boxed_slice()
+        .try_into()
+        .map_err(|_| malformed())?;
+    if opened.secret_material.len() != SECRET_SIZE {
+        return Err(malformed());
+    }
+
+    let mut secret = Zeroizing::new([0u8; SECRET_SIZE]);
+    secret.copy_from_slice(&opened.secret_material);
+    if public_key_from_secret(&secret) != *public {
+        return Err(malformed());
+    }
+
+    Ok(CheckedKeyPair { secret, public })
 }
 
 /// Validates the structural shape of a `private.key` file and returns the key

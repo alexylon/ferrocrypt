@@ -589,7 +589,9 @@ fn ensure_public_key_suite_supported(suite: KeypairSuite) -> Result<(), CryptoEr
 /// rules; a recipient string of any other key type rejects as
 /// [`CryptoError::UnsupportedKeyType`]. Applies [`KeyReadLimits::default`]
 /// as the local resource policy.
-pub(crate) fn decode_x25519_recipient(recipient: &str) -> Result<[u8; 32], CryptoError> {
+pub(crate) fn decode_x25519_recipient(
+    recipient: &str,
+) -> Result<[u8; x25519::PUBLIC_KEY_SIZE], CryptoError> {
     match decode_public_key(recipient, KeyReadLimits::default())?.material {
         PublicKeyMaterial::X25519(bytes) => Ok(bytes),
         other => Err(CryptoError::UnsupportedKeyType {
@@ -722,10 +724,7 @@ fn check_native_material(type_name: &str, key_material: &[u8]) -> Result<(), Cry
     let valid = match KeyType::from_type_name(type_name) {
         None => return Ok(()),
         Some(KeyType::X25519) => <&[u8; x25519::PUBLIC_KEY_SIZE]>::try_from(key_material)
-            .is_ok_and(|bytes| {
-                !x25519::is_zero_public_key(bytes)
-                    && x25519::is_canonical_public_key_encoding(bytes)
-            }),
+            .is_ok_and(x25519::is_valid_public_key),
         Some(KeyType::X25519MlKem768) => {
             <&[u8; x25519_mlkem768::PUBLIC_KEY_SIZE]>::try_from(key_material)
                 .is_ok_and(x25519_mlkem768::is_valid_public_key)

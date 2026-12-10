@@ -4414,7 +4414,9 @@ fn small_order_vector_reaches_the_during_operation_check() {
 
     // Any clamped scalar drives the agreement to the identity, so the private
     // key here only has to be a well-formed one.
-    let private_key = [0x77u8; x25519::PRIVATE_KEY_SIZE];
+    let private_key = x25519::UnlockedPrivateKey::from_secret(zeroize::Zeroizing::new(
+        [0x77u8; x25519::PRIVATE_KEY_SIZE],
+    ));
     match x25519::unwrap(&body, &private_key) {
         Err(CryptoError::InvalidFormat(crate::error::FormatDefect::MalformedRecipientEntry)) => {}
         other => panic!("expected the all-zero shared-secret rejection, got {other:?}"),
@@ -6565,15 +6567,15 @@ fn write_private_key_ext_and_pair_cases(
         &seal(
             "private-key-ext-ignorable",
             &tlv_bytes(UNKNOWN_IGNORABLE_TAG, b"ignorable"),
-            &opened.public,
+            opened.public.as_slice(),
         ),
         "private-key-a",
-        Ok(&opened.public),
+        Ok(opened.public.as_slice()),
     );
     let critical = seal(
         "private-key-ext-unknown-critical",
         &unknown_critical_tlv_region(),
-        &opened.public,
+        opened.public.as_slice(),
     );
     let row = private_key_open_row(
         corpus,
@@ -6592,7 +6594,7 @@ fn write_private_key_ext_and_pair_cases(
         &seal(
             "private-key-ext-malformed",
             &tlv_value_running_past_region(UNKNOWN_IGNORABLE_TAG),
-            &opened.public,
+            opened.public.as_slice(),
         ),
         "private-key-a",
         Err(("private_key_ext_value_runs_past_region", "malformed_tlv")),
@@ -7390,7 +7392,7 @@ fn write_private_key_unlock_check_cases(
         "private-key-open-unsupported-type",
         UNSUPPORTED_KEY_TYPE,
         secret,
-        &opened.public,
+        opened.public.as_slice(),
         b"",
     );
     let row = private_key_open_row(
@@ -9649,7 +9651,8 @@ fn unwrap_any_slot(
                 argon2id::unwrap(body.try_into().ok()?, passphrase, None, &|_| {}).ok()
             }
             (x25519::TYPE_NAME, _, Some(OpenedKeyFile::X25519(opened))) => {
-                x25519::unwrap(body.try_into().ok()?, &opened.secret).ok()
+                let private_key = x25519::UnlockedPrivateKey::from_secret(opened.secret.clone());
+                x25519::unwrap(body.try_into().ok()?, &private_key).ok()
             }
             (x25519_mlkem768::TYPE_NAME, _, Some(OpenedKeyFile::X25519MlKem768(opened))) => {
                 let private_key =

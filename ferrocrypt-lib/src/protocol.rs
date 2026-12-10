@@ -14,7 +14,7 @@
 //!
 //! Algorithm-specific logic plugs in via the [`RecipientScheme`] /
 //! [`DecryptionCredential`] traits — both `pub(crate)`. Recipient modules
-//! produce / consume opaque [`RecipientBody`] bytes; only this module
+//! produce / consume opaque recipient body bytes; only this module
 //! constructs full headers or verifies the header MAC.
 //!
 //! ## Decryption order (`FORMAT.md` §3.7)
@@ -54,22 +54,22 @@ use crate::fs::paths::{
 };
 use crate::key::files::{PRIVATE_KEY_FILENAME, PUBLIC_KEY_FILENAME};
 use crate::progress::{ByteProgress, ProgressReader};
-use crate::recipient::entry::{RecipientBody, RecipientEntry};
+use crate::recipient::entry::RecipientEntry;
 #[cfg(test)]
 use crate::recipient::policy::MixingPolicy;
 use crate::recipient::policy::{
-    NativeMixingRule, NativeRecipientType, classify_recipient_mode, count_supported_recipients,
+    NativeRecipientType, classify_recipient_mode, count_supported_recipients,
 };
 use crate::{ProgressEvent, UnauthenticatedRecipientMode};
 
-/// Encrypt-side scheme: turn a [`FileKey`] into a recipient body of
-/// scheme-specific bytes.
+/// Encrypt-side scheme: turn a [`FileKey`] into the body of a recipient
+/// entry of [`Self::RECIPIENT_TYPE`].
 ///
-/// `TYPE_NAME` and `MIXING_RULE` are associated constants so the
-/// multi-recipient `encrypt` orchestrator can enforce the mixing rule
-/// before any KDF runs. Implementations must not build full
-/// [`RecipientEntry`] framing or compute the header MAC — those
-/// concerns live in this module.
+/// [`encrypt`] reads the type name, the mixing rule, and the body length
+/// from `RECIPIENT_TYPE` in the native registry, so it enforces the mixing
+/// rule before any KDF runs and frames every body as an entry of that type.
+/// Implementations must not build full [`RecipientEntry`] framing or
+/// compute the header MAC — those concerns live in this module.
 ///
 /// `on_event` lets schemes whose wrap step is expensive (today only
 /// `argon2id`) emit [`ProgressEvent::DerivingPassphraseWrapKey`] at the
@@ -78,8 +78,8 @@ use crate::{ProgressEvent, UnauthenticatedRecipientMode};
 /// sub-millisecond) must ignore the parameter — emitting from them would
 /// lie about a long pause that never happens.
 pub(crate) trait RecipientScheme {
-    const TYPE_NAME: &'static str;
-    const MIXING_RULE: NativeMixingRule;
+    /// Native recipient type of the entries this scheme writes.
+    const RECIPIENT_TYPE: NativeRecipientType;
 
     /// Writer-side preflight for scheme-carried parameters, run by
     /// [`encrypt`] on every recipient before any filesystem, archive,
@@ -91,28 +91,31 @@ pub(crate) trait RecipientScheme {
     /// explicitly.
     fn validate_for_write(&self) -> Result<(), CryptoError>;
 
+    /// Wraps `file_key` into a body of `RECIPIENT_TYPE`.
+    /// [`RecipientEntry::native`] refuses a body of another length.
     fn wrap_file_key(
         &self,
         file_key: &FileKey,
         on_event: &dyn Fn(&ProgressEvent),
-    ) -> Result<RecipientBody, CryptoError>;
+    ) -> Result<Vec<u8>, CryptoError>;
 }
 
-/// Decrypt-side scheme: try to unwrap a candidate [`FileKey`] from a
-/// recipient body whose `type_name` already matched
-/// `DecryptionCredential::TYPE_NAME` — the orchestrator pre-filters slots
-/// before calling this.
+/// Decrypt-side scheme: try to unwrap a candidate [`FileKey`] from the
+/// body of a recipient entry of [`Self::RECIPIENT_TYPE`]. The orchestrator
+/// tries a credential on the slots of that type only, and takes the file
+/// mode the credential decrypts from the native registry.
 ///
-/// Return shape:
+/// A returned `file_key` is a candidate: the caller must verify the
+/// header MAC under the derived `header_key` before accepting it
+/// (`FORMAT.md` §3.7 step 8). Errors:
 ///
-/// - `Ok(Some(file_key))` — AEAD authentication succeeded; the caller
-///   now must verify the header MAC under the derived `header_key`
-///   before accepting the candidate (`FORMAT.md` §3.7 step 8).
-/// - `Ok(None)` — AEAD authentication failed on a structurally-valid
-///   body. Caller skips this slot and tries the next supported one.
-///   This is the ONLY meaning of `Ok(None)`; hard failures (KDF cap
-///   exceeded, malformed embedded KDF params, structural defects in
-///   the body shape) are `Err(CryptoError::*)`.
+/// - [`CryptoError::RecipientUnwrapFailed`] — AEAD authentication failed
+///   on a structurally valid body: a wrong credential or a modified body,
+///   which AEAD cannot tell apart. The caller skips this slot and tries the
+///   next supported one. A scheme reports nothing else this way.
+/// - Any other error — a hard failure (KDF cap exceeded, malformed
+///   embedded KDF params, a structural defect in the body, an all-zero
+///   X25519 shared secret) that rejects the whole file.
 ///
 /// `on_event` lets schemes whose unwrap step is expensive (today only
 /// `argon2id`) emit [`ProgressEvent::DerivingPassphraseWrapKey`] at the
@@ -120,18 +123,17 @@ pub(crate) trait RecipientScheme {
 /// schemes: one key agreement or decapsulation + one HKDF,
 /// sub-millisecond) must ignore the parameter.
 pub(crate) trait DecryptionCredential {
-    const TYPE_NAME: &'static str;
-    /// File mode this credential scheme can decrypt. Used by the
-    /// orchestrator to surface a typed
-    /// [`CryptoError::DecryptorModeMismatch`] when a caller drives
-    /// `decrypt` with the wrong credential for the file's recipient list.
-    const EXPECTED_MODE: UnauthenticatedRecipientMode;
+    /// Native recipient type of the slots this credential opens. Its
+    /// [`NativeRecipientType::recipient_mode`] is the file mode the
+    /// credential decrypts, which the orchestrator compares with the file's
+    /// to report [`CryptoError::DecryptorModeMismatch`].
+    const RECIPIENT_TYPE: NativeRecipientType;
 
     fn unwrap_file_key(
         &self,
         body: &[u8],
         on_event: &dyn Fn(&ProgressEvent),
-    ) -> Result<Option<FileKey>, CryptoError>;
+    ) -> Result<FileKey, CryptoError>;
 }
 
 // ─── Encrypt ───────────────────────────────────────────────────────────────
@@ -144,18 +146,18 @@ pub(crate) const WRITE_EXT_BYTES: &[u8] = b"";
 
 /// Encrypts `input_path` under one or more recipients of a single
 /// scheme. Wire format is the `.fcr` container with `recipients.len()`
-/// entries whose type matches `R::TYPE_NAME`. Every entry seals the same
+/// entries of type `R::RECIPIENT_TYPE`. Every entry seals the same
 /// per-file `file_key` for its respective recipient.
 ///
 /// Defense-in-depth checks (run by this function regardless of caller):
 ///
 /// - `recipients` must be non-empty (the public API enforces this at
 ///   construction time; the orchestrator double-checks).
-/// - If `R::MIXING_RULE.requires_single_entry()` then `recipients.len()`
-///   must be exactly 1. The public API can only reach this code with a
-///   single passphrase, but the assertion stops a future caller bypass
-///   from emitting an `argon2id` file with two bodies (`FORMAT.md` §4.1
-///   forbids it).
+/// - If the mixing rule of `R::RECIPIENT_TYPE` requires a single entry,
+///   `recipients.len()` must be exactly 1. The public API can only reach
+///   this code with a single passphrase, but the assertion stops a future
+///   caller bypass from emitting an `argon2id` file with two bodies
+///   (`FORMAT.md` §4.1 forbids it).
 ///
 /// # Writer/reader lockstep
 ///
@@ -185,10 +187,12 @@ pub(crate) fn encrypt<R: RecipientScheme>(
     if recipients.is_empty() {
         return Err(CryptoError::EmptyRecipientList);
     }
-    if R::MIXING_RULE.requires_single_entry() && recipients.len() > 1 {
+    let recipient_type = R::RECIPIENT_TYPE;
+    let mixing_rule = recipient_type.mixing_rule();
+    if mixing_rule.requires_single_entry() && recipients.len() > 1 {
         return Err(CryptoError::IncompatibleRecipients {
-            type_name: R::TYPE_NAME.to_string(),
-            policy: R::MIXING_RULE.diagnostic_policy(),
+            type_name: recipient_type.type_name().to_string(),
+            policy: mixing_rule.diagnostic_policy(),
         });
     }
 
@@ -196,12 +200,10 @@ pub(crate) fn encrypt<R: RecipientScheme>(
     // here so no in-crate caller can emit a file the same-configured
     // reader rejects. `api::Encryptor::write` runs them earlier too,
     // so misconfiguration fails before recipient key files are read.
-    let native_type = NativeRecipientType::from_type_name(R::TYPE_NAME)
-        .ok_or(crate::error::internal_invariant!("unknown native scheme"))?;
     preflight_header_write_limits(
         header_read_limits,
         recipients.len(),
-        native_type,
+        recipient_type,
         WRITE_EXT_BYTES,
     )?;
     for recipient in &recipients {
@@ -245,10 +247,12 @@ pub(crate) fn encrypt<R: RecipientScheme>(
     // Wrap the file_key for each recipient under the same scheme. After
     // the bodies are built, the raw file_key is no longer needed; drop
     // it immediately so the plaintext window in memory is minimal.
+    // `RecipientEntry::native` names each entry after `recipient_type` and
+    // refuses a body of another length.
     let mut entries = Vec::with_capacity(recipients.len());
     for recipient in &recipients {
         let body = recipient.wrap_file_key(&file_key, on_event)?;
-        entries.push(build_native_entry(R::TYPE_NAME, body)?);
+        entries.push(RecipientEntry::native(recipient_type, body)?);
     }
     drop(file_key);
     // Wrapping was the recipients' last use. Everything below runs on the
@@ -287,20 +291,6 @@ pub(crate) fn encrypt<R: RecipientScheme>(
         &built,
         on_event,
     )
-}
-
-/// Builds a `RecipientEntry` from a scheme-produced body, validating
-/// that the declared scheme is one of the recognised native types.
-/// `RecipientEntry::native` enforces the canonical body length for the
-/// type, so a scheme that returns the wrong number of bytes fails here.
-fn build_native_entry(
-    type_name: &'static str,
-    body: RecipientBody,
-) -> Result<RecipientEntry, CryptoError> {
-    debug_assert_eq!(body.type_name, type_name);
-    let ty = NativeRecipientType::from_type_name(type_name)
-        .ok_or(crate::error::internal_invariant!("unknown native scheme"))?;
-    RecipientEntry::native(ty, body.bytes)
 }
 
 /// Enforces the exact `.fcr` header shape the writer will emit against
@@ -564,11 +554,12 @@ pub(crate) fn decrypt_session<I: DecryptionCredential>(
     //      candidate `file_key` is not final until the header MAC also
     //      verifies under the derived `header_key`.
     let stream_nonce = parsed.fixed.stream_nonce;
+    let type_name = I::RECIPIENT_TYPE.type_name();
     let mut had_successful_unwrap = false;
     let mut selected_payload_key: Option<crate::crypto::keys::PayloadKey> = None;
 
     for entry in parsed.recipient_entries.iter() {
-        if entry.type_name != I::TYPE_NAME {
+        if entry.type_name != type_name {
             // Unknown non-critical entries: skipped. Critical unknowns
             // were rejected in step 5.
             continue;
@@ -581,9 +572,13 @@ pub(crate) fn decrypt_session<I: DecryptionCredential>(
                 crate::error::FormatDefect::MalformedRecipientEntry,
             ));
         }
-        let file_key = match credential.unwrap_file_key(&entry.body, on_event)? {
-            Some(k) => k,
-            None => continue,
+        // Only an AEAD failure, a wrong credential or a modified body, moves
+        // on to the next slot: another slot may still open. Every other
+        // error rejects the file.
+        let file_key = match credential.unwrap_file_key(&entry.body, on_event) {
+            Ok(file_key) => file_key,
+            Err(CryptoError::RecipientUnwrapFailed { .. }) => continue,
+            Err(other) => return Err(other),
         };
         had_successful_unwrap = true;
 
@@ -598,8 +593,8 @@ pub(crate) fn decrypt_session<I: DecryptionCredential>(
         // there — every supported slot still attempts unwrap, so wall
         // time does not betray which MAC-verified slot matched
         // (FORMAT.md §3.7 SHOULD-level mitigation). Slots whose AEAD
-        // unwrap fails (`Ok(None)`) skip the `derive_subkeys` and the
-        // `verify_header_mac` below, so a residual delta of
+        // unwrap fails (`RecipientUnwrapFailed`) skip the `derive_subkeys`
+        // and the `verify_header_mac` below, so a residual delta of
         // ~one HKDF + one HMAC remains per AEAD-passing slot. The goal
         // §3.7 protects is position anonymity: the delta does NOT depend
         // on which slot matched, so wall time cannot reveal the
@@ -635,7 +630,7 @@ pub(crate) fn decrypt_session<I: DecryptionCredential>(
     let Some(payload_key) = selected_payload_key else {
         // No slot MAC-verified. [`failure_for`]'s `(mode × had_unwrap)`
         // matrix picks the surfaced variant.
-        return Err(failure_for(mode, I::TYPE_NAME, had_successful_unwrap));
+        return Err(failure_for(mode, type_name, had_successful_unwrap));
     };
 
     // 9. TLV validation runs AFTER MAC verify, so the validator is
@@ -675,18 +670,20 @@ fn counting_reads<'a>(
     ProgressReader::new(encrypted_file, ByteProgress::start(done, total, on_event))
 }
 
-/// Verifies that the classified file mode matches the credential scheme's
-/// declared [`DecryptionCredential::EXPECTED_MODE`]. On mismatch, returns a
-/// typed [`CryptoError::DecryptorModeMismatch`] carrying both modes so
-/// the caller can pattern-match without comparing strings.
+/// Verifies that the classified file mode matches the mode of the
+/// credential scheme's [`DecryptionCredential::RECIPIENT_TYPE`]. On
+/// mismatch, returns a typed [`CryptoError::DecryptorModeMismatch`]
+/// carrying both modes so the caller can pattern-match without comparing
+/// strings.
 fn check_mode_matches_scheme<I: DecryptionCredential>(
     mode: UnauthenticatedRecipientMode,
 ) -> Result<(), CryptoError> {
-    if mode == I::EXPECTED_MODE {
+    let expected = I::RECIPIENT_TYPE.recipient_mode();
+    if mode == expected {
         return Ok(());
     }
     Err(CryptoError::DecryptorModeMismatch {
-        expected: I::EXPECTED_MODE,
+        expected,
         found: mode,
     })
 }
@@ -1370,7 +1367,9 @@ mod tests {
             KeyReadLimits::default(),
             &|_| {},
         )?;
-        let credential = x25519::X25519Credential { private_key_bytes };
+        let credential = x25519::X25519Credential {
+            private_key: x25519::UnlockedPrivateKey::from_secret(private_key_bytes),
+        };
         decrypt(
             credential,
             fcr,
@@ -1410,15 +1409,14 @@ mod tests {
         }
 
         impl DecryptionCredential for DropRecording<'_> {
-            const TYPE_NAME: &'static str = argon2id::TYPE_NAME;
-            const EXPECTED_MODE: UnauthenticatedRecipientMode =
-                UnauthenticatedRecipientMode::Passphrase;
+            const RECIPIENT_TYPE: NativeRecipientType =
+                <argon2id::PassphraseCredential<'static> as DecryptionCredential>::RECIPIENT_TYPE;
 
             fn unwrap_file_key(
                 &self,
                 body: &[u8],
                 on_event: &dyn Fn(&ProgressEvent),
-            ) -> Result<Option<FileKey>, CryptoError> {
+            ) -> Result<FileKey, CryptoError> {
                 self.inner.unwrap_file_key(body, on_event)
             }
         }
@@ -1512,9 +1510,8 @@ mod tests {
         }
 
         impl RecipientScheme for DropRecording {
-            const TYPE_NAME: &'static str = argon2id::TYPE_NAME;
-            const MIXING_RULE: NativeMixingRule =
-                <argon2id::PassphraseRecipient as RecipientScheme>::MIXING_RULE;
+            const RECIPIENT_TYPE: NativeRecipientType =
+                <argon2id::PassphraseRecipient as RecipientScheme>::RECIPIENT_TYPE;
 
             fn validate_for_write(&self) -> Result<(), CryptoError> {
                 self.inner.validate_for_write()
@@ -1524,7 +1521,7 @@ mod tests {
                 &self,
                 file_key: &FileKey,
                 on_event: &dyn Fn(&ProgressEvent),
-            ) -> Result<RecipientBody, CryptoError> {
+            ) -> Result<Vec<u8>, CryptoError> {
                 self.inner.wrap_file_key(file_key, on_event)
             }
         }

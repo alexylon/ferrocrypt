@@ -1015,7 +1015,7 @@ impl PrivateKeyDecryptor {
         let output_path = match opened {
             OpenedKeyFile::X25519(opened) => protocol::decrypt_session(
                 x25519::X25519Credential {
-                    private_key_bytes: opened.secret,
+                    private_key: x25519::UnlockedPrivateKey::from_checked(opened),
                 },
                 session,
                 output_dir,
@@ -1025,7 +1025,7 @@ impl PrivateKeyDecryptor {
             )?,
             OpenedKeyFile::X25519MlKem768(opened) => protocol::decrypt_session(
                 x25519_mlkem768::X25519MlKem768Credential {
-                    private_key: x25519_mlkem768::UnlockedPrivateKey::from_seed(opened.secret),
+                    private_key: x25519_mlkem768::UnlockedPrivateKey::from_checked(opened),
                 },
                 session,
                 output_dir,

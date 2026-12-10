@@ -23,27 +23,28 @@ use crate::passphrase::Passphrase;
 
 use crate::CryptoError;
 use crate::ProgressEvent;
-use crate::crypto::aead::{WRAP_NONCE_SIZE, WRAPPED_FILE_KEY_SIZE, open_file_key, seal_file_key};
+use crate::crypto::aead::{FILE_KEY_ENVELOPE_SIZE, open_file_key, seal_file_key};
 use crate::crypto::kdf::{
     ARGON2_SALT_SIZE, KDF_PARAMS_SIZE, KdfLimit, KdfParams, check_passphrase_len,
 };
 use crate::crypto::keys::{FileKey, derive_passphrase_wrap_key, random_bytes};
 use crate::error::FormatDefect;
+use crate::recipient::native::fixed_body;
+use crate::recipient::policy::NativeRecipientType;
 
 /// Wire-format `type_name` for this recipient.
 pub(crate) const TYPE_NAME: &str = "argon2id";
 
 /// Recipient body length in bytes (`FORMAT.md` §4.1).
-pub(crate) const BODY_LENGTH: usize =
-    ARGON2_SALT_SIZE + KDF_PARAMS_SIZE + WRAP_NONCE_SIZE + WRAPPED_FILE_KEY_SIZE;
+pub(crate) const BODY_LENGTH: usize = ARGON2_SALT_SIZE + KDF_PARAMS_SIZE + FILE_KEY_ENVELOPE_SIZE;
 
 /// HKDF-SHA3-256 `info` for the passphrase-derived wrap key.
 pub(crate) const HKDF_INFO_WRAP: &[u8] = b"ferrocrypt/v1/recipient/argon2id/wrap";
 
 const SALT_OFFSET: usize = 0;
 pub(crate) const KDF_PARAMS_OFFSET: usize = SALT_OFFSET + ARGON2_SALT_SIZE;
-const WRAP_NONCE_OFFSET: usize = KDF_PARAMS_OFFSET + KDF_PARAMS_SIZE;
-const WRAPPED_FILE_KEY_OFFSET: usize = WRAP_NONCE_OFFSET + WRAP_NONCE_SIZE;
+/// Offset of the file-key envelope, `wrap_nonce || wrapped_file_key`.
+const ENVELOPE_OFFSET: usize = KDF_PARAMS_OFFSET + KDF_PARAMS_SIZE;
 
 /// `FORMAT.md` §4.1 pre-cryptographic checks for a parsed `argon2id`
 /// body: `kdf_params` outside the §2.2 structural bounds rejects the
@@ -73,10 +74,10 @@ pub(crate) fn validate_body_preflight(body: &[u8]) -> Result<(), CryptoError> {
 
 /// Wraps `file_key` for a passphrase recipient.
 ///
-/// Generates fresh random `argon2_salt` and `wrap_nonce`, runs Argon2id
-/// then HKDF-SHA3-256 to derive the wrap key, and seals `file_key`
-/// via XChaCha20-Poly1305 with empty AAD. Returns the canonical
-/// 116-byte recipient body.
+/// Generates a fresh random `argon2_salt`, runs Argon2id then
+/// HKDF-SHA3-256 to derive the wrap key, and seals `file_key` under a
+/// fresh `wrap_nonce` via XChaCha20-Poly1305 with empty AAD. Returns the
+/// canonical 116-byte recipient body.
 ///
 /// Emits [`ProgressEvent::DerivingPassphraseWrapKey`] immediately before
 /// Argon2id starts. The passphrase-length check, KDF parameter validation,
@@ -97,15 +98,14 @@ pub(crate) fn wrap(
     on_event(&ProgressEvent::DerivingPassphraseWrapKey);
     let wrap_key =
         derive_passphrase_wrap_key(passphrase, &argon2_salt, kdf_params, HKDF_INFO_WRAP)?;
-    let wrap_nonce = random_bytes::<WRAP_NONCE_SIZE>()?;
-    let wrapped_file_key = seal_file_key(&wrap_key, &wrap_nonce, file_key)?;
+    let envelope = seal_file_key(&wrap_key, file_key)?;
 
     let mut body = [0u8; BODY_LENGTH];
     body[SALT_OFFSET..SALT_OFFSET + ARGON2_SALT_SIZE].copy_from_slice(&argon2_salt);
     body[KDF_PARAMS_OFFSET..KDF_PARAMS_OFFSET + KDF_PARAMS_SIZE]
         .copy_from_slice(&kdf_params.to_bytes());
-    body[WRAP_NONCE_OFFSET..WRAP_NONCE_OFFSET + WRAP_NONCE_SIZE].copy_from_slice(&wrap_nonce);
-    body[WRAPPED_FILE_KEY_OFFSET..].copy_from_slice(&wrapped_file_key);
+    body[ENVELOPE_OFFSET..].copy_from_slice(&envelope);
+
     Ok(body)
 }
 
@@ -141,16 +141,13 @@ pub(crate) fn unwrap(
     kdf_bytes.copy_from_slice(&body[KDF_PARAMS_OFFSET..KDF_PARAMS_OFFSET + KDF_PARAMS_SIZE]);
     let kdf_params = KdfParams::from_bytes(&kdf_bytes, kdf_limit)?;
 
-    let mut wrap_nonce = [0u8; WRAP_NONCE_SIZE];
-    wrap_nonce.copy_from_slice(&body[WRAP_NONCE_OFFSET..WRAP_NONCE_OFFSET + WRAP_NONCE_SIZE]);
-
-    let mut wrapped_file_key = [0u8; WRAPPED_FILE_KEY_SIZE];
-    wrapped_file_key.copy_from_slice(&body[WRAPPED_FILE_KEY_OFFSET..]);
+    let mut envelope = [0u8; FILE_KEY_ENVELOPE_SIZE];
+    envelope.copy_from_slice(&body[ENVELOPE_OFFSET..]);
 
     on_event(&ProgressEvent::DerivingPassphraseWrapKey);
     let wrap_key =
         derive_passphrase_wrap_key(passphrase, &argon2_salt, &kdf_params, HKDF_INFO_WRAP)?;
-    open_file_key(&wrap_key, &wrap_nonce, &wrapped_file_key, || {
+    open_file_key(&wrap_key, &envelope, || {
         CryptoError::RecipientUnwrapFailed {
             type_name: TYPE_NAME.to_string(),
         }
@@ -175,13 +172,7 @@ pub(crate) struct PassphraseRecipient {
 }
 
 impl crate::protocol::RecipientScheme for PassphraseRecipient {
-    const TYPE_NAME: &'static str = TYPE_NAME;
-    // Read the rule from the native registry so adding or changing a
-    // policy in `NativeRecipientType::mixing_rule` cannot drift away
-    // from the encrypt-side trait const that the orchestrator uses
-    // for its defense-in-depth cardinality check.
-    const MIXING_RULE: crate::recipient::policy::NativeMixingRule =
-        crate::recipient::policy::NativeRecipientType::Argon2id.mixing_rule();
+    const RECIPIENT_TYPE: NativeRecipientType = NativeRecipientType::Argon2id;
 
     fn validate_for_write(&self) -> Result<(), CryptoError> {
         // The same structural + floor + resource gate the reader's
@@ -195,12 +186,8 @@ impl crate::protocol::RecipientScheme for PassphraseRecipient {
         &self,
         file_key: &FileKey,
         on_event: &dyn Fn(&ProgressEvent),
-    ) -> Result<crate::recipient::entry::RecipientBody, CryptoError> {
-        let bytes = wrap(file_key, &self.passphrase, &self.kdf_params, on_event)?;
-        Ok(crate::recipient::entry::RecipientBody {
-            type_name: TYPE_NAME,
-            bytes: bytes.to_vec(),
-        })
+    ) -> Result<Vec<u8>, CryptoError> {
+        Ok(wrap(file_key, &self.passphrase, &self.kdf_params, on_event)?.to_vec())
     }
 }
 
@@ -215,31 +202,22 @@ pub(crate) struct PassphraseCredential<'a> {
 }
 
 impl<'a> crate::protocol::DecryptionCredential for PassphraseCredential<'a> {
-    const TYPE_NAME: &'static str = TYPE_NAME;
-    const EXPECTED_MODE: crate::UnauthenticatedRecipientMode =
-        crate::UnauthenticatedRecipientMode::Passphrase;
+    const RECIPIENT_TYPE: NativeRecipientType = NativeRecipientType::Argon2id;
 
     fn unwrap_file_key(
         &self,
         body: &[u8],
         on_event: &dyn Fn(&ProgressEvent),
-    ) -> Result<Option<FileKey>, CryptoError> {
-        let body_array: &[u8; BODY_LENGTH] = body.try_into().map_err(|_| {
-            CryptoError::InvalidFormat(crate::error::FormatDefect::MalformedRecipientEntry)
-        })?;
-        // KDF cap and structural KDF-param validation happen inside
-        // `unwrap` BEFORE Argon2id runs. Wrong passphrase / tampered
-        // body surface as `RecipientUnwrapFailed` from `unwrap`; per
-        // `DecryptionCredential` semantics we collapse those into `Ok(None)`
-        // and propagate everything else (including the cap-exceeded
-        // error) as `Err`. The progress event is emitted inside
-        // `unwrap` only after structural / cap checks have already
-        // passed, so a cap-exceeded body produces no spurious event.
-        match unwrap(body_array, &self.passphrase, self.kdf_limit, on_event) {
-            Ok(file_key) => Ok(Some(file_key)),
-            Err(CryptoError::RecipientUnwrapFailed { .. }) => Ok(None),
-            Err(other) => Err(other),
-        }
+    ) -> Result<FileKey, CryptoError> {
+        // `unwrap` applies the KDF cap and the structural KDF-parameter
+        // checks before Argon2id runs, and emits the progress event only
+        // after them, so a body over the cap produces no event.
+        unwrap(
+            fixed_body(body)?,
+            &self.passphrase,
+            self.kdf_limit,
+            on_event,
+        )
     }
 }
 
@@ -274,6 +252,7 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
+    use crate::crypto::aead::{WRAP_NONCE_SIZE, WRAPPED_FILE_KEY_SIZE};
     use crate::crypto::keys::FILE_KEY_SIZE;
 
     fn passphrase(s: &str) -> Passphrase {
@@ -353,7 +332,7 @@ mod tests {
         let pass = passphrase("p");
         let kdf = KdfParams::test_fast_default();
         let mut body = wrap(&file_key, &pass, &kdf, &noop()).unwrap();
-        body[WRAPPED_FILE_KEY_OFFSET] ^= 0x01;
+        body[ENVELOPE_OFFSET + WRAP_NONCE_SIZE] ^= 0x01;
         match unwrap(&body, &pass, None, &noop()) {
             Err(CryptoError::RecipientUnwrapFailed { type_name }) => {
                 assert_eq!(type_name, TYPE_NAME);
@@ -403,7 +382,7 @@ mod tests {
         let pass = passphrase("p");
         let kdf = KdfParams::test_fast_default();
         let mut body = wrap(&file_key, &pass, &kdf, &noop()).unwrap();
-        body[WRAP_NONCE_OFFSET] ^= 0x01;
+        body[ENVELOPE_OFFSET] ^= 0x01;
         match unwrap(&body, &pass, None, &noop()) {
             Err(CryptoError::RecipientUnwrapFailed { type_name }) => {
                 assert_eq!(type_name, TYPE_NAME);
@@ -524,8 +503,7 @@ mod tests {
         let body = wrap(&file_key, &pass, &kdf, &noop()).unwrap();
         assert_eq!(SALT_OFFSET, 0);
         assert_eq!(KDF_PARAMS_OFFSET, 32);
-        assert_eq!(WRAP_NONCE_OFFSET, 44);
-        assert_eq!(WRAPPED_FILE_KEY_OFFSET, 68);
+        assert_eq!(ENVELOPE_OFFSET, 44);
         assert_eq!(body.len(), 116);
     }
 

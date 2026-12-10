@@ -275,8 +275,7 @@ Decryption stages 1–4 are represented by the crate-internal `DecryptSession`, 
 
 ```rust
 pub(crate) trait RecipientScheme {
-    const TYPE_NAME: &'static str;
-    const MIXING_RULE: NativeMixingRule;
+    const RECIPIENT_TYPE: NativeRecipientType;
 
     fn validate_for_write(&self) -> Result<(), CryptoError>;
 
@@ -284,20 +283,21 @@ pub(crate) trait RecipientScheme {
         &self,
         file_key: &FileKey,
         on_event: &dyn Fn(&ProgressEvent),
-    ) -> Result<RecipientBody, CryptoError>;
+    ) -> Result<Vec<u8>, CryptoError>;
 }
 
 pub(crate) trait DecryptionCredential {
-    const TYPE_NAME: &'static str;
-    const EXPECTED_MODE: UnauthenticatedRecipientMode;
+    const RECIPIENT_TYPE: NativeRecipientType;
 
     fn unwrap_file_key(
         &self,
         body: &[u8],
         on_event: &dyn Fn(&ProgressEvent),
-    ) -> Result<Option<FileKey>, CryptoError>;
+    ) -> Result<FileKey, CryptoError>;
 }
 ```
+
+Each scheme names its type once, as a `NativeRecipientType`; `protocol.rs` reads the type name, mixing rule, body length, and file mode from that registry entry. The slot loop skips a slot only for `RecipientUnwrapFailed`, the AEAD failure every scheme reports for a wrong credential or a modified body; any other error rejects the file.
 
 Rules:
 
@@ -543,7 +543,8 @@ It contains:
 
 - AEAD seal helpers;
 - AEAD open helpers;
-- the wrap-nonce and Poly1305 tag size constants.
+- the file-key envelope, `wrap_nonce || wrapped_file_key`, that every native recipient body ends with: `seal_file_key` draws a fresh nonce for each one (`FORMAT.md` §2.1);
+- the wrap-nonce, Poly1305 tag, and envelope size constants.
 
 Common AEAD behavior is not duplicated in Argon2id recipients, X25519 recipients, private-key handling, or payload-stream code.
 
@@ -610,14 +611,13 @@ body
 It contains:
 
 - `RecipientEntry` for parsed entries;
-- `RecipientBody` for scheme body bytes plus type name;
 - canonical recipient-entry serialization. `RecipientEntry::checked_wire_len` applies the writer-side rules that correspond to `parse_one` (`validate_type_name_grammar`, reserved flag bits, and `body.len() <= BODY_LEN_MAX`) and returns the exact encoded length. `container::build_encrypted_header` uses these lengths to enforce `HEADER_LEN_MAX` before allocating the combined recipient buffer, then serializes each entry through `RecipientEntry::to_bytes_checked`. The test-only `to_bytes` remains available for tests that intentionally create invalid bytes.
 - strict framing parsing;
 - unknown-body opacity.
 
 Rules:
 
-- Recipient schemes produce `RecipientBody`, not full header entries.
+- Recipient schemes produce body bytes, not full header entries.
 - Only `recipient/entry.rs` constructs or serializes `RecipientEntry` framing.
 - Generic recipient-entry code never parses, normalizes, or interprets unsupported recipient bodies.
 
@@ -719,22 +719,22 @@ It contains:
 
 - X25519 recipient body layout;
 - X25519 recipient body length validation;
-- canonical public-key encoding check (`is_canonical_public_key_encoding`, `FORMAT.md` §2.4): every public-value ingress rejects a non-canonical RFC 7748 alias rather than normalizing it, so one curve point cannot acquire two fingerprints or recipient strings. The recipient-string encoder and the fingerprint helpers apply the same rules, so a writer cannot produce material a reader would refuse (`FORMAT.md` §7, §7.2);
+- the `FORMAT.md` §2.4 rules for an X25519 public value (`is_valid_public_key`: not all zero, canonically encoded), the one check for every X25519 value, the X25519 half of an `x25519-mlkem768` key or ciphertext included: every public-value ingress rejects a non-canonical RFC 7748 alias rather than normalizing it, so one curve point cannot acquire two fingerprints or recipient strings. The recipient-string encoder and the fingerprint helpers apply the same rules, so a writer cannot produce material a reader would refuse (`FORMAT.md` §7, §7.2);
 - the `x25519` body preflight (`validate_body_preflight`): an all-zero or non-canonical ephemeral public key rejects during `classify_recipient_mode` (`FORMAT.md` §3.7 step 8) and again inside `unwrap`, before any private-key unlock or key agreement. The `argon2id` module carries the matching hook under the same name: `kdf_params` outside the `FORMAT.md` §2.2 structural bounds rejects at step 8, before a passphrase is collected. Both are reached through `NativeRecipientType::validate_body`, so a native type without a body preflight is a missing match arm rather than a silent gap. Only structural bounds belong in these hooks — the caller's `KdfLimit` arrives after classification and stays enforced inside `unwrap`;
 - ephemeral key handling;
-- all-zero shared-secret rejection (file-fatal `InvalidFormat(MalformedRecipientEntry)` on the decrypt side per `FORMAT.md` §2.4 / §4.2; the credential adapter propagates it instead of collapsing to the slot-skip channel reserved for AEAD failures);
+- all-zero shared-secret rejection (`nonzero_shared_secret`, which `x25519-mlkem768` also uses; file-fatal `InvalidFormat(MalformedRecipientEntry)` on the decrypt side per `FORMAT.md` §2.4 / §4.2, which the slot loop does not skip);
 - wrap-key derivation;
 - file-key seal/open logic;
 - X25519 key-pair generation logic;
 - public-key recipient conversion for X25519;
-- the X25519 checks on an unlocked `private.key` (`check_opened_private_key`): its type, the lengths of both halves, and that the scalar yields the stored public key (`FORMAT.md` §8);
+- the X25519 checks on an unlocked `private.key` (`check_opened_private_key`, through the shared `check_opened_key_pair`): its type, the lengths of both halves, and that the scalar yields the stored public key (`FORMAT.md` §8);
 - `RecipientScheme` implementation (ignores the progress callback — X25519 wrap is sub-millisecond);
 - `DecryptionCredential` implementation (ignores the progress callback — X25519 unwrap is sub-millisecond, and the expensive `private.key` Argon2id ran before the slot loop, in `recipient::native::open_key_file`);
 - tests and vectors for the native X25519 scheme.
 
 It does not own the generic `private.key` binary layout. Generic private-key file structure belongs to `key/private.rs`.
 
-`recipient/native/mod.rs` dispatches on `KeyType`, the registry of key types both key-file readers share: key-pair generation (`generate_keypair`), the `private.key` unlock (`open_key_file`, which reads and unlocks the file and hands the result to the matching type's `check_opened_private_key`), and the structural validator (`validate_private_key_shape`, which takes the public-key and wrapped-secret sizes from the type the file names). A key type added there reaches key generation, both `private.key` readers, and the `public.key` reader together, so no release can accept a public key it cannot decrypt with.
+`recipient/native/mod.rs` dispatches on `KeyType`, the registry of key types both key-file readers share: key-pair generation (`generate_keypair`), the `private.key` unlock (`open_key_file`, which reads and unlocks the file and hands the result to the matching type's `check_opened_private_key`), and the structural validator (`validate_private_key_shape`, which takes the public-key and wrapped-secret sizes from the type the file names). A key type added there reaches key generation, both `private.key` readers, and the `public.key` reader together, so no release can accept a public key it cannot decrypt with. It also holds what the schemes share: the `FORMAT.md` §8 checks on an unlocked key (`check_opened_key_pair`, given each type's sizes and public-key derivation), the fixed-length body backstop (`fixed_body`), and the writer error for an unusable recipient key (`invalid_recipient_public_key`).
 
 ### 5.6 `recipient/native/x25519_mlkem768.rs`
 

@@ -309,7 +309,7 @@ fn malformed_private_key() -> CryptoError {
 ///
 /// The one comparison both readers make, [`open_private_key`] and the
 /// structural validator
-/// [`validate_private_key_shape`](crate::recipient::native::x25519::validate_private_key_shape),
+/// [`validate_private_key_shape`](crate::recipient::native::validate_private_key_shape),
 /// so both refuse a file of the wrong length before either reads the type
 /// name. The unlock applies its local caps first, which the validator does
 /// not apply.
@@ -651,8 +651,9 @@ pub(crate) fn open_private_key(
 /// Private key for public-key-recipient decryption.
 ///
 /// Today, the only supported source is a passphrase-protected FerroCrypt
-/// `private.key` file containing X25519 secret material. The value carries
-/// the passphrase that unlocks its source, so
+/// `private.key` file holding the secret of a supported
+/// [`KeyType`](crate::KeyType). The value carries the passphrase that
+/// unlocks its source, so
 /// [`crate::PrivateKeyDecryptor::decrypt`] takes no separate credential and
 /// a future source that unlocks differently fits the same signature.
 ///

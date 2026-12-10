@@ -11,14 +11,17 @@ use zeroize::Zeroizing;
 
 use crate::CryptoError;
 
-/// HKDF-SHA3-256 expansion to a 32-byte key.
+/// Length in bytes of every HKDF-SHA3-256 output (`FORMAT.md` §2.3).
+pub(crate) const HKDF_OUTPUT_SIZE: usize = 32;
+
+/// HKDF-SHA3-256 expansion to a [`HKDF_OUTPUT_SIZE`]-byte key.
 pub(crate) fn hkdf_expand_sha3_256(
     salt: Option<&[u8]>,
     ikm: &[u8],
     info: &[u8],
-) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
+) -> Result<Zeroizing<[u8; HKDF_OUTPUT_SIZE]>, CryptoError> {
     let hkdf = Hkdf::<Sha3_256>::new(salt, ikm);
-    let mut out = Zeroizing::new([0u8; 32]);
+    let mut out = Zeroizing::new([0u8; HKDF_OUTPUT_SIZE]);
     hkdf.expand(info, out.as_mut())
         .map_err(|_| crate::error::internal_crypto_failure!("HKDF expand failed"))?;
     Ok(out)

@@ -315,7 +315,7 @@ impl HeaderKey {
     }
 }
 
-/// Derives a 32-byte wrap key from a passphrase via
+/// Derives an XChaCha20-Poly1305 wrap key from a passphrase via
 /// `Argon2id → HKDF-SHA3-256`. Used by:
 /// - the `argon2id` recipient body wrap
 ///   (`info = "ferrocrypt/v1/recipient/argon2id/wrap"`)
@@ -328,7 +328,7 @@ pub(crate) fn derive_passphrase_wrap_key(
     argon2_salt: &[u8; ARGON2_SALT_SIZE],
     kdf_params: &KdfParams,
     info: &[u8],
-) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
+) -> Result<Zeroizing<[u8; ENCRYPTION_KEY_SIZE]>, CryptoError> {
     let ikm = kdf_params.hash_passphrase(passphrase.expose(), argon2_salt)?;
     hkdf_expand_sha3_256(Some(argon2_salt), ikm.as_ref(), info)
 }

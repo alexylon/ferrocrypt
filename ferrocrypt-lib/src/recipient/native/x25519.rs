@@ -26,29 +26,32 @@
 //! ## All-zero shared-secret rejection
 //!
 //! Both [`wrap`] and [`unwrap`] reject an all-zero X25519 shared secret
-//! per `FORMAT.md` §2.4 / §4.2. This catches a small-order ephemeral /
-//! recipient key combination; the check uses constant-time compare.
-//! [`unwrap`] also re-applies [`validate_body_preflight`], so an
-//! all-zero or non-canonical ephemeral rejects there too.
+//! per `FORMAT.md` §2.4 / §4.2, through [`nonzero_shared_secret`]. This
+//! catches a small-order ephemeral / recipient key combination; the check
+//! uses constant-time compare. [`unwrap`] also re-applies
+//! [`validate_body_preflight`], so an all-zero or non-canonical ephemeral
+//! rejects there too.
 //!
 //! On the decrypt side the rejection is **file-fatal**, not
 //! slot-skippable: an all-zero shared secret is credential-independent
 //! (any decryptor would compute the same value), so [`unwrap`] surfaces
-//! it as `InvalidFormat(MalformedRecipientEntry)` and the
-//! [`X25519Credential`] adapter propagates the error rather than
-//! collapsing it to the slot-skip channel reserved for AEAD failures.
+//! it as `InvalidFormat(MalformedRecipientEntry)`, and the slot loop
+//! skips a slot only for `RecipientUnwrapFailed`, the AEAD failure.
 
-use x25519_dalek::{PublicKey, StaticSecret};
+use x25519_dalek::{PublicKey, SharedSecret, StaticSecret};
 use zeroize::Zeroizing;
 
 use crate::CryptoError;
-use crate::crypto::aead::{
-    TAG_SIZE, WRAP_NONCE_SIZE, WRAPPED_FILE_KEY_SIZE, open_file_key, seal_file_key,
-};
+use crate::crypto::aead::{FILE_KEY_ENVELOPE_SIZE, TAG_SIZE, open_file_key, seal_file_key};
 use crate::crypto::hkdf::hkdf_expand_sha3_256;
-use crate::crypto::keys::{FileKey, random_bytes, random_secret};
+use crate::crypto::keys::{ENCRYPTION_KEY_SIZE, FileKey, random_secret};
 use crate::crypto::mac::ct_eq_32;
 use crate::error::FormatDefect;
+use crate::key::KeyType;
+use crate::recipient::native::{
+    CheckedKeyPair, check_opened_key_pair, fixed_body, invalid_recipient_public_key,
+};
+use crate::recipient::policy::NativeRecipientType;
 
 /// Wire-format `type_name` for this recipient.
 pub(crate) const TYPE_NAME: &str = "x25519";
@@ -59,32 +62,32 @@ pub(crate) const PUBLIC_KEY_SIZE: usize = 32;
 /// X25519 private-key (scalar input) length in bytes.
 pub(crate) const PRIVATE_KEY_SIZE: usize = 32;
 
+/// X25519 shared-secret length in bytes.
+pub(crate) const SHARED_SECRET_SIZE: usize = 32;
+
 /// Length in bytes of a native X25519 `wrapped_secret` in a `private.key`:
 /// the 32-byte scalar and its 16-byte AEAD tag (`FORMAT.md` §8).
 pub(crate) const WRAPPED_SECRET_LEN: usize = PRIVATE_KEY_SIZE + TAG_SIZE;
 
 /// Recipient body length in bytes (`FORMAT.md` §4.2).
-pub(crate) const BODY_LENGTH: usize = PUBLIC_KEY_SIZE + WRAP_NONCE_SIZE + WRAPPED_FILE_KEY_SIZE;
+pub(crate) const BODY_LENGTH: usize = PUBLIC_KEY_SIZE + FILE_KEY_ENVELOPE_SIZE;
 
 /// HKDF-SHA3-256 `info` for the X25519 ECDH-derived wrap key.
 pub(crate) const HKDF_INFO_WRAP: &[u8] = b"ferrocrypt/v1/recipient/x25519/wrap";
 
 pub(crate) const EPHEMERAL_PUBLIC_KEY_OFFSET: usize = 0;
-const WRAP_NONCE_OFFSET: usize = EPHEMERAL_PUBLIC_KEY_OFFSET + PUBLIC_KEY_SIZE;
-const WRAPPED_FILE_KEY_OFFSET: usize = WRAP_NONCE_OFFSET + WRAP_NONCE_SIZE;
+/// Offset of the file-key envelope, `wrap_nonce || wrapped_file_key`.
+const ENVELOPE_OFFSET: usize = EPHEMERAL_PUBLIC_KEY_OFFSET + PUBLIC_KEY_SIZE;
 
-/// Structurally rejects the all-zero X25519 public key — the only
-/// small-order point we can pre-screen without carrying an explicit
-/// blocklist. RFC 7748 §6.1 motivates the check but publishes no such
-/// list. Public-key ingress points (`PublicKey::from_x25519_bytes`,
-/// `decode_x25519_recipient`, `read_public_key`) call this so a
-/// degenerate key cannot construct a `PublicKey` value in the first
-/// place. Other small-order points are still backstopped by the
-/// shared-secret all-zero check inside [`wrap`] and [`unwrap`].
+/// `true` for the all-zero X25519 public value — the only small-order
+/// point we can pre-screen without carrying an explicit blocklist.
+/// RFC 7748 §6.1 motivates the check but publishes no such list. Other
+/// small-order points are still backstopped by the shared-secret
+/// all-zero check inside [`wrap`] and [`unwrap`].
 ///
 /// Constant-time compare so timing of structural rejection cannot leak
 /// the input bytes.
-pub(crate) fn is_zero_public_key(bytes: &[u8; PUBLIC_KEY_SIZE]) -> bool {
+fn is_zero_public_key(bytes: &[u8; PUBLIC_KEY_SIZE]) -> bool {
     ct_eq_32(bytes, &[0u8; PUBLIC_KEY_SIZE])
 }
 
@@ -108,7 +111,7 @@ pub(crate) const FIELD_PRIME_LE: [u8; PUBLIC_KEY_SIZE] = [
 ///
 /// Branchless compare so timing of structural rejection cannot leak
 /// the input bytes.
-pub(crate) fn is_canonical_public_key_encoding(bytes: &[u8; PUBLIC_KEY_SIZE]) -> bool {
+fn is_canonical_public_key_encoding(bytes: &[u8; PUBLIC_KEY_SIZE]) -> bool {
     // Little-endian `bytes < FIELD_PRIME_LE`: scanning from the most
     // significant byte, the first differing byte decides.
     let mut is_below = 0u8;
@@ -118,6 +121,31 @@ pub(crate) fn is_canonical_public_key_encoding(bytes: &[u8; PUBLIC_KEY_SIZE]) ->
         all_equal_so_far &= u8::from(byte == prime_byte);
     }
     is_below == 1
+}
+
+/// `true` when `bytes` keeps the `FORMAT.md` §2.4 rules for an X25519
+/// public value: not all zero, and canonically encoded. The one rule for
+/// every X25519 value FerroCrypt reads or writes: an `x25519` public key
+/// and ephemeral value, and the X25519 half of an `x25519-mlkem768` public
+/// key and ciphertext. Every public-key ingress, the recipient-string
+/// writer, and the fingerprint helpers apply it, so a value that breaks it
+/// cannot become a `PublicKey`, a recipient string, or a fingerprint. A
+/// small-order value passes it; [`nonzero_shared_secret`] refuses the
+/// all-zero shared secret such a value gives.
+pub(crate) fn is_valid_public_key(bytes: &[u8; PUBLIC_KEY_SIZE]) -> bool {
+    !is_zero_public_key(bytes) && is_canonical_public_key_encoding(bytes)
+}
+
+/// X25519 key agreement that refuses an all-zero shared secret
+/// (`FORMAT.md` §2.4): a small-order public value gives one for every
+/// scalar. Returns `None` for it. Constant-time compare, so the check does
+/// not leak the shared secret.
+pub(crate) fn nonzero_shared_secret(
+    secret: &StaticSecret,
+    public: &PublicKey,
+) -> Option<SharedSecret> {
+    let shared = secret.diffie_hellman(public);
+    (!ct_eq_32(shared.as_bytes(), &[0u8; SHARED_SECRET_SIZE])).then_some(shared)
 }
 
 /// `FORMAT.md` §4.2 pre-cryptographic checks for a parsed `x25519`
@@ -137,7 +165,7 @@ pub(crate) fn validate_body_preflight(body: &[u8]) -> Result<(), CryptoError> {
         .ok_or(CryptoError::InvalidFormat(
             FormatDefect::MalformedRecipientEntry,
         ))?;
-    if is_zero_public_key(ephemeral) || !is_canonical_public_key_encoding(ephemeral) {
+    if !is_valid_public_key(ephemeral) {
         return Err(CryptoError::InvalidFormat(
             FormatDefect::MalformedRecipientEntry,
         ));
@@ -147,9 +175,9 @@ pub(crate) fn validate_body_preflight(body: &[u8]) -> Result<(), CryptoError> {
 
 /// Wraps `file_key` for an X25519 recipient.
 ///
-/// Rejects a non-canonical `recipient_public_key_bytes` encoding first
-/// (`FORMAT.md` §4.2: writers validate before the key agreement; every
-/// `PublicKey` ingress already enforces this, so the check here is the
+/// Rejects a recipient public key that breaks the `FORMAT.md` §2.4 rules
+/// first (§4.2: writers validate before the key agreement; every
+/// `PublicKey` ingress already enforces them, so the check here is the
 /// writer-side backstop for crate-internal callers). Then generates a
 /// fresh ephemeral X25519 keypair, performs ECDH against
 /// `recipient_public_key_bytes`, and rejects an all-zero shared secret. Derives
@@ -158,48 +186,69 @@ pub(crate) fn validate_body_preflight(body: &[u8]) -> Result<(), CryptoError> {
 /// XChaCha20-Poly1305 with empty AAD. Returns the canonical 104-byte
 /// recipient body.
 ///
-/// A non-canonical recipient encoding and an all-zero shared secret
-/// both surface as [`CryptoError::InvalidInput`] with the "Invalid
-/// recipient public key" message, since either way this is an
-/// encrypt-time user error (the caller-supplied recipient public key
-/// is unusable).
+/// Both rejections surface as [`invalid_recipient_public_key`], since
+/// either way this is an encrypt-time user error (the caller-supplied
+/// recipient public key is unusable).
 pub(crate) fn wrap(
     file_key: &FileKey,
     recipient_public_key_bytes: &[u8; PUBLIC_KEY_SIZE],
 ) -> Result<[u8; BODY_LENGTH], CryptoError> {
-    if !is_canonical_public_key_encoding(recipient_public_key_bytes) {
-        return Err(CryptoError::InvalidInput(
-            "Invalid recipient public key".to_string(),
-        ));
+    if !is_valid_public_key(recipient_public_key_bytes) {
+        return Err(invalid_recipient_public_key());
     }
+
     let ephemeral_raw = random_secret::<PRIVATE_KEY_SIZE>()?;
     let ephemeral_secret = StaticSecret::from(*ephemeral_raw);
     let ephemeral_public_key = PublicKey::from(&ephemeral_secret);
     let recipient_public_key = PublicKey::from(*recipient_public_key_bytes);
-    let shared = ephemeral_secret.diffie_hellman(&recipient_public_key);
-    if ct_eq_32(shared.as_bytes(), &[0u8; PUBLIC_KEY_SIZE]) {
-        return Err(CryptoError::InvalidInput(
-            "Invalid recipient public key".to_string(),
-        ));
-    }
+    let shared = nonzero_shared_secret(&ephemeral_secret, &recipient_public_key)
+        .ok_or_else(invalid_recipient_public_key)?;
     let wrap_key = derive_wrap_key(
         ephemeral_public_key.as_bytes(),
         recipient_public_key.as_bytes(),
         shared.as_bytes(),
     )?;
-    let wrap_nonce = random_bytes::<WRAP_NONCE_SIZE>()?;
-    let wrapped_file_key = seal_file_key(&wrap_key, &wrap_nonce, file_key)?;
+    let envelope = seal_file_key(&wrap_key, file_key)?;
 
     let mut body = [0u8; BODY_LENGTH];
     body[EPHEMERAL_PUBLIC_KEY_OFFSET..EPHEMERAL_PUBLIC_KEY_OFFSET + PUBLIC_KEY_SIZE]
         .copy_from_slice(ephemeral_public_key.as_bytes());
-    body[WRAP_NONCE_OFFSET..WRAP_NONCE_OFFSET + WRAP_NONCE_SIZE].copy_from_slice(&wrap_nonce);
-    body[WRAPPED_FILE_KEY_OFFSET..].copy_from_slice(&wrapped_file_key);
+    body[ENVELOPE_OFFSET..].copy_from_slice(&envelope);
+
     Ok(body)
 }
 
+/// An `x25519` private key ready for the slot loop: the secret scalar,
+/// wiped on drop, and the public key it yields, held once rather than
+/// computed once per recipient slot.
+pub(crate) struct UnlockedPrivateKey {
+    secret: Zeroizing<[u8; PRIVATE_KEY_SIZE]>,
+    public_key: [u8; PUBLIC_KEY_SIZE],
+}
+
+impl UnlockedPrivateKey {
+    /// Takes both halves of an unlocked `private.key`.
+    /// [`check_opened_private_key`] has confirmed that the stored public key
+    /// is the one the secret yields, so it is not computed again.
+    pub(crate) fn from_checked(key_pair: OpenedX25519KeyFile) -> Self {
+        Self {
+            secret: key_pair.secret,
+            public_key: *key_pair.public,
+        }
+    }
+
+    /// Computes the public key of `secret`, which is wiped when the value
+    /// drops. For tests that hold a secret but no key file.
+    #[cfg(test)]
+    pub(crate) fn from_secret(secret: Zeroizing<[u8; PRIVATE_KEY_SIZE]>) -> Self {
+        let public_key = public_key_from_secret(&secret);
+
+        Self { secret, public_key }
+    }
+}
+
 /// Opens an `x25519` recipient body and recovers a candidate
-/// `file_key` using the recipient's static X25519 private key.
+/// `file_key` using the recipient's unlocked private key.
 ///
 /// Two failure classes, deliberately distinguished:
 ///
@@ -208,21 +257,20 @@ pub(crate) fn wrap(
 ///   per `FORMAT.md` §2.4 / §4.2 — surfaces as
 ///   `CryptoError::InvalidFormat(FormatDefect::MalformedRecipientEntry)`.
 ///   Credential-independent: any decryptor would observe the same all-zero
-///   value, so the spec mandates file-fatal rejection. The
-///   [`X25519Credential`] adapter propagates this error rather than
-///   collapsing it to `Ok(None)`.
+///   value, so the spec mandates file-fatal rejection, and the slot loop
+///   does not skip it.
 /// - **AEAD authentication failure:** wrong recipient private key or
 ///   tampered wrapped envelope — both surface as
 ///   [`CryptoError::RecipientUnwrapFailed`] with `type_name = "x25519"`.
 ///   Indistinguishable at the AEAD layer and credential-dependent (a
-///   different key holder might still unwrap a sibling slot), so the
-///   adapter collapses these into the slot-skip channel.
+///   different key holder might still unwrap a sibling slot), so the slot
+///   loop skips to the next slot.
 ///
 /// Per `FORMAT.md` §3.7 the candidate `file_key` is not considered
 /// final until the header MAC also verifies.
 pub(crate) fn unwrap(
     body: &[u8; BODY_LENGTH],
-    private_key_bytes: &[u8; PRIVATE_KEY_SIZE],
+    private_key: &UnlockedPrivateKey,
 ) -> Result<FileKey, CryptoError> {
     // Repeated here so the ephemeral rule holds for any caller, not only
     // for bodies that reached this function through the §3.7 preflight.
@@ -233,27 +281,22 @@ pub(crate) fn unwrap(
         &body[EPHEMERAL_PUBLIC_KEY_OFFSET..EPHEMERAL_PUBLIC_KEY_OFFSET + PUBLIC_KEY_SIZE],
     );
 
-    let mut wrap_nonce = [0u8; WRAP_NONCE_SIZE];
-    wrap_nonce.copy_from_slice(&body[WRAP_NONCE_OFFSET..WRAP_NONCE_OFFSET + WRAP_NONCE_SIZE]);
+    let mut envelope = [0u8; FILE_KEY_ENVELOPE_SIZE];
+    envelope.copy_from_slice(&body[ENVELOPE_OFFSET..]);
 
-    let mut wrapped_file_key = [0u8; WRAPPED_FILE_KEY_SIZE];
-    wrapped_file_key.copy_from_slice(&body[WRAPPED_FILE_KEY_OFFSET..]);
-
-    let x25519_private_key = StaticSecret::from(*private_key_bytes);
-    let recipient_public_key = PublicKey::from(&x25519_private_key);
-    let ephemeral_public_key = PublicKey::from(ephemeral_public_key_bytes);
-    let shared = x25519_private_key.diffie_hellman(&ephemeral_public_key);
-    if ct_eq_32(shared.as_bytes(), &[0u8; PUBLIC_KEY_SIZE]) {
-        return Err(CryptoError::InvalidFormat(
-            FormatDefect::MalformedRecipientEntry,
-        ));
-    }
+    let shared = nonzero_shared_secret(
+        &StaticSecret::from(*private_key.secret),
+        &PublicKey::from(ephemeral_public_key_bytes),
+    )
+    .ok_or(CryptoError::InvalidFormat(
+        FormatDefect::MalformedRecipientEntry,
+    ))?;
     let wrap_key = derive_wrap_key(
         &ephemeral_public_key_bytes,
-        recipient_public_key.as_bytes(),
+        &private_key.public_key,
         shared.as_bytes(),
     )?;
-    open_file_key(&wrap_key, &wrap_nonce, &wrapped_file_key, || {
+    open_file_key(&wrap_key, &envelope, || {
         CryptoError::RecipientUnwrapFailed {
             type_name: TYPE_NAME.to_string(),
         }
@@ -265,8 +308,8 @@ pub(crate) fn unwrap(
 fn derive_wrap_key(
     ephemeral_public_key_bytes: &[u8; PUBLIC_KEY_SIZE],
     recipient_public_key_bytes: &[u8; PUBLIC_KEY_SIZE],
-    shared_secret: &[u8; PUBLIC_KEY_SIZE],
-) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
+    shared_secret: &[u8; SHARED_SECRET_SIZE],
+) -> Result<Zeroizing<[u8; ENCRYPTION_KEY_SIZE]>, CryptoError> {
     let mut salt = [0u8; 2 * PUBLIC_KEY_SIZE];
     salt[..PUBLIC_KEY_SIZE].copy_from_slice(ephemeral_public_key_bytes);
     salt[PUBLIC_KEY_SIZE..].copy_from_slice(recipient_public_key_bytes);
@@ -282,13 +325,7 @@ pub(crate) struct X25519Recipient<'a> {
 }
 
 impl<'a> crate::protocol::RecipientScheme for X25519Recipient<'a> {
-    const TYPE_NAME: &'static str = TYPE_NAME;
-    // Read the rule from the native registry so adding or changing a
-    // policy in `NativeRecipientType::mixing_rule` cannot drift away
-    // from the encrypt-side trait const that the orchestrator uses
-    // for its defense-in-depth cardinality check.
-    const MIXING_RULE: crate::recipient::policy::NativeMixingRule =
-        crate::recipient::policy::NativeRecipientType::X25519.mixing_rule();
+    const RECIPIENT_TYPE: NativeRecipientType = NativeRecipientType::X25519;
 
     fn validate_for_write(&self) -> Result<(), CryptoError> {
         // X25519 wrap carries no caller-supplied KDF parameters; the
@@ -306,25 +343,19 @@ impl<'a> crate::protocol::RecipientScheme for X25519Recipient<'a> {
         // the parameter is intentionally ignored (per the
         // `RecipientScheme::wrap_file_key` contract).
         _on_event: &dyn Fn(&crate::ProgressEvent),
-    ) -> Result<crate::recipient::entry::RecipientBody, CryptoError> {
-        let bytes = wrap(file_key, self.recipient_public_key_bytes)?;
-        Ok(crate::recipient::entry::RecipientBody {
-            type_name: TYPE_NAME,
-            bytes: bytes.to_vec(),
-        })
+    ) -> Result<Vec<u8>, CryptoError> {
+        Ok(wrap(file_key, self.recipient_public_key_bytes)?.to_vec())
     }
 }
 
-/// Decrypt-side handle for the `x25519` recipient. Owns the 32-byte
-/// recipient secret in `Zeroizing` so it's wiped on drop.
+/// Decrypt-side handle for the `x25519` recipient. Owns the unlocked
+/// private key, whose secret is wiped on drop.
 pub(crate) struct X25519Credential {
-    pub private_key_bytes: Zeroizing<[u8; PRIVATE_KEY_SIZE]>,
+    pub private_key: UnlockedPrivateKey,
 }
 
 impl crate::protocol::DecryptionCredential for X25519Credential {
-    const TYPE_NAME: &'static str = TYPE_NAME;
-    const EXPECTED_MODE: crate::UnauthenticatedRecipientMode =
-        crate::UnauthenticatedRecipientMode::PublicKey;
+    const RECIPIENT_TYPE: NativeRecipientType = NativeRecipientType::X25519;
 
     fn unwrap_file_key(
         &self,
@@ -335,26 +366,18 @@ impl crate::protocol::DecryptionCredential for X25519Credential {
         // expensive `private.key` Argon2id step happens before the
         // slot loop, in `recipient::native::open_key_file`.
         _on_event: &dyn Fn(&crate::ProgressEvent),
-    ) -> Result<Option<FileKey>, CryptoError> {
-        let body_array: &[u8; BODY_LENGTH] = body
-            .try_into()
-            .map_err(|_| CryptoError::InvalidFormat(FormatDefect::MalformedRecipientEntry))?;
-        // Per [`unwrap`]'s contract, wrong-recipient-key and tampered-body
-        // surface as `RecipientUnwrapFailed` (credential-dependent: collapse
-        // to `Ok(None)` so the slot loop tries the next supported entry).
-        // An all-zero ECDH shared secret surfaces as
-        // `InvalidFormat(MalformedRecipientEntry)` (credential-independent
-        // structural defect per FORMAT.md §2.4 / §4.2: propagate so the
-        // entire file is rejected).
-        match unwrap(body_array, &self.private_key_bytes) {
-            Ok(file_key) => Ok(Some(file_key)),
-            Err(CryptoError::RecipientUnwrapFailed { .. }) => Ok(None),
-            Err(other) => Err(other),
-        }
+    ) -> Result<FileKey, CryptoError> {
+        unwrap(fixed_body(body)?, &self.private_key)
     }
 }
 
 // ─── Key-pair generation ───────────────────────────────────────────────────
+
+/// Computes the X25519 public key a secret scalar yields:
+/// `X25519(secret, basepoint)`.
+pub(crate) fn public_key_from_secret(secret: &[u8; PRIVATE_KEY_SIZE]) -> [u8; PUBLIC_KEY_SIZE] {
+    PublicKey::from(&StaticSecret::from(*secret)).to_bytes()
+}
 
 /// Generates a fresh X25519 key pair via the OS CSPRNG. Returns
 /// `(secret_material, public_material)` where the secret bytes live in
@@ -367,13 +390,10 @@ impl crate::protocol::DecryptionCredential for X25519Credential {
 /// encoding, atomic finalize) lives in the higher-level entry point.
 pub(crate) fn generate_keypair()
 -> Result<(Zeroizing<[u8; PRIVATE_KEY_SIZE]>, [u8; PUBLIC_KEY_SIZE]), CryptoError> {
-    let raw = random_secret::<PRIVATE_KEY_SIZE>()?;
-    let secret = StaticSecret::from(*raw);
-    let public = PublicKey::from(&secret);
-    let secret_material = Zeroizing::new(secret.to_bytes());
-    drop(secret);
-    let public_material = *public.as_bytes();
-    Ok((secret_material, public_material))
+    let secret = random_secret::<PRIVATE_KEY_SIZE>()?;
+    let public = public_key_from_secret(&secret);
+
+    Ok((secret, public))
 }
 
 // ─── private.key reader (X25519-specific checks) ───────────────────────────
@@ -398,10 +418,7 @@ pub(crate) fn open_x25519_private_key(
 /// `X25519(secret_material, basepoint)`, so a caller that wants only the public
 /// half takes these bytes rather than copying the secret again to recompute
 /// them.
-pub(crate) struct OpenedX25519KeyFile {
-    pub secret: Zeroizing<[u8; PRIVATE_KEY_SIZE]>,
-    pub public: [u8; PUBLIC_KEY_SIZE],
-}
+pub(crate) type OpenedX25519KeyFile = CheckedKeyPair<PRIVATE_KEY_SIZE, PUBLIC_KEY_SIZE>;
 
 /// Reads and unlocks a `private.key` file that must hold an X25519 key:
 /// [`crate::recipient::native::unlock_key_file`] followed by
@@ -425,63 +442,24 @@ pub(crate) fn open_x25519_key_file(
 }
 
 /// Applies the `FORMAT.md` §8 native X25519 rules to an unlocked
-/// `private.key`: the type name, a 32-byte `public_material`, a 32-byte
-/// `secret_material`, and a stored public key equal to
-/// `X25519(secret_material, basepoint)`.
+/// `private.key` through [`check_opened_key_pair`]: the type name, a
+/// 32-byte `public_material`, a 32-byte `secret_material`, and a stored
+/// public key equal to `X25519(secret_material, basepoint)`.
 ///
 /// # Errors
 ///
-/// - [`CryptoError::UnsupportedKeyType`] when the key is of another type.
-/// - [`FormatDefect::MalformedPrivateKey`] for a wrong length of either
-///   half, or stored public material that does not match the secret.
+/// Those of [`check_opened_key_pair`].
 pub(crate) fn check_opened_private_key(
     opened: crate::key::private::OpenedPrivateKey,
 ) -> Result<OpenedX25519KeyFile, CryptoError> {
-    if opened.type_name != TYPE_NAME {
-        return Err(CryptoError::UnsupportedKeyType {
-            type_name: opened.type_name,
-        });
-    }
-
-    let public_material: [u8; PUBLIC_KEY_SIZE] = opened
-        .public_material
-        .as_slice()
-        .try_into()
-        .map_err(|_| CryptoError::InvalidFormat(FormatDefect::MalformedPrivateKey))?;
-
-    if opened.secret_material.len() != PRIVATE_KEY_SIZE {
-        return Err(CryptoError::InvalidFormat(
-            FormatDefect::MalformedPrivateKey,
-        ));
-    }
-
-    let mut secret = Zeroizing::new([0u8; PRIVATE_KEY_SIZE]);
-    secret.copy_from_slice(&opened.secret_material);
-
-    // FORMAT.md §8: native X25519 readers must compute
-    // X25519(secret_material, basepoint) and reject unless the result
-    // exactly equals the authenticated `public_material`. AEAD-AAD
-    // already authenticated `public_material` against tampering, but a
-    // file produced by a buggy or malicious writer can still seal a
-    // mismatched pair; this check rejects that case before the secret
-    // is ever used to unwrap a recipient body.
-    let derived_public = PublicKey::from(&StaticSecret::from(*secret));
-    if derived_public.as_bytes() != &public_material {
-        return Err(CryptoError::InvalidFormat(
-            FormatDefect::MalformedPrivateKey,
-        ));
-    }
-
-    Ok(OpenedX25519KeyFile {
-        secret,
-        public: public_material,
-    })
+    check_opened_key_pair(opened, KeyType::X25519, public_key_from_secret)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::CryptoError;
+    use crate::crypto::aead::{WRAP_NONCE_SIZE, WRAPPED_FILE_KEY_SIZE};
     use crate::crypto::kdf::KdfParams;
     use crate::crypto::keys::FILE_KEY_SIZE;
     use crate::error::FormatDefect;
@@ -802,6 +780,10 @@ mod tests {
         (*secret, public)
     }
 
+    fn unlocked(secret: [u8; PRIVATE_KEY_SIZE]) -> UnlockedPrivateKey {
+        UnlockedPrivateKey::from_secret(Zeroizing::new(secret))
+    }
+
     #[test]
     fn body_length_matches_field_sum() {
         assert_eq!(
@@ -829,7 +811,7 @@ mod tests {
         let file_key = FileKey::from_bytes_for_tests([0x42u8; FILE_KEY_SIZE]);
         let (sk, pk) = keypair();
         let body = wrap(&file_key, &pk).unwrap();
-        let recovered = unwrap(&body, &sk).unwrap();
+        let recovered = unwrap(&body, &unlocked(sk)).unwrap();
         assert_eq!(recovered.expose(), file_key.expose());
     }
 
@@ -839,7 +821,7 @@ mod tests {
         let (_alice_sk, alice_pk) = keypair();
         let (bob_sk, _bob_pk) = keypair();
         let body = wrap(&file_key, &alice_pk).unwrap();
-        match unwrap(&body, &bob_sk) {
+        match unwrap(&body, &unlocked(bob_sk)) {
             Err(CryptoError::RecipientUnwrapFailed { type_name }) => {
                 assert_eq!(type_name, TYPE_NAME);
             }
@@ -852,8 +834,8 @@ mod tests {
         let file_key = FileKey::from_bytes_for_tests([0u8; FILE_KEY_SIZE]);
         let (sk, pk) = keypair();
         let mut body = wrap(&file_key, &pk).unwrap();
-        body[WRAPPED_FILE_KEY_OFFSET] ^= 0x01;
-        match unwrap(&body, &sk) {
+        body[ENVELOPE_OFFSET + WRAP_NONCE_SIZE] ^= 0x01;
+        match unwrap(&body, &unlocked(sk)) {
             Err(CryptoError::RecipientUnwrapFailed { type_name }) => {
                 assert_eq!(type_name, TYPE_NAME);
             }
@@ -867,7 +849,7 @@ mod tests {
         let (sk, pk) = keypair();
         let mut body = wrap(&file_key, &pk).unwrap();
         body[EPHEMERAL_PUBLIC_KEY_OFFSET] ^= 0x01;
-        match unwrap(&body, &sk) {
+        match unwrap(&body, &unlocked(sk)) {
             Err(CryptoError::RecipientUnwrapFailed { type_name }) => {
                 assert_eq!(type_name, TYPE_NAME);
             }
@@ -880,8 +862,8 @@ mod tests {
         let file_key = FileKey::from_bytes_for_tests([0u8; FILE_KEY_SIZE]);
         let (sk, pk) = keypair();
         let mut body = wrap(&file_key, &pk).unwrap();
-        body[WRAP_NONCE_OFFSET] ^= 0x01;
-        match unwrap(&body, &sk) {
+        body[ENVELOPE_OFFSET] ^= 0x01;
+        match unwrap(&body, &unlocked(sk)) {
             Err(CryptoError::RecipientUnwrapFailed { type_name }) => {
                 assert_eq!(type_name, TYPE_NAME);
             }
@@ -895,16 +877,15 @@ mod tests {
         // point; the body preflight at the head of `unwrap` rejects it
         // before any key agreement runs. Per `FORMAT.md` §2.4 / §4.2 the
         // rejection is credential-independent — a structural defect
-        // (file-fatal) rather than a slot-skippable AEAD failure, so the
-        // [`X25519Credential`] adapter propagates the error instead of
-        // collapsing to `Ok(None)`. The all-zero shared-secret backstop
-        // is covered at the protocol level with a canonical small-order
-        // point.
+        // (file-fatal) rather than a slot-skippable AEAD failure, so it
+        // is not `RecipientUnwrapFailed`, the one error the slot loop
+        // skips. The all-zero shared-secret backstop is covered at the
+        // protocol level with a canonical small-order point.
         let file_key = FileKey::from_bytes_for_tests([0u8; FILE_KEY_SIZE]);
         let (sk, pk) = keypair();
         let mut body = wrap(&file_key, &pk).unwrap();
         body[EPHEMERAL_PUBLIC_KEY_OFFSET..EPHEMERAL_PUBLIC_KEY_OFFSET + PUBLIC_KEY_SIZE].fill(0);
-        match unwrap(&body, &sk) {
+        match unwrap(&body, &unlocked(sk)) {
             Err(CryptoError::InvalidFormat(FormatDefect::MalformedRecipientEntry)) => {}
             other => {
                 panic!("expected MalformedRecipientEntry for all-zero ephemeral, got {other:?}")
@@ -924,7 +905,7 @@ mod tests {
         let (sk, pk) = keypair();
         let mut body = wrap(&file_key, &pk).unwrap();
         body[EPHEMERAL_PUBLIC_KEY_OFFSET + PUBLIC_KEY_SIZE - 1] |= 0x80;
-        match unwrap(&body, &sk) {
+        match unwrap(&body, &unlocked(sk)) {
             Err(CryptoError::InvalidFormat(FormatDefect::MalformedRecipientEntry)) => {}
             other => {
                 panic!(
@@ -934,14 +915,14 @@ mod tests {
         }
     }
 
-    /// Credential-adapter contract: an all-zero shared secret must not be
-    /// collapsed into the slot-skip channel. The adapter propagates
-    /// `InvalidFormat(MalformedRecipientEntry)` so the surrounding
-    /// decrypt loop rejects the whole file (FORMAT.md §2.4 / §4.2).
-    /// Wrong-key AEAD failures keep their existing `Ok(None)` mapping —
+    /// Credential-adapter contract: an all-zero ephemeral must not reach
+    /// the slot-skip channel. The adapter reports
+    /// `InvalidFormat(MalformedRecipientEntry)`, not `RecipientUnwrapFailed`,
+    /// so the surrounding decrypt loop rejects the whole file (FORMAT.md
+    /// §2.4 / §4.2). Wrong-key AEAD failures report `RecipientUnwrapFailed`,
     /// covered by the dedicated wrong-key test above.
     #[test]
-    fn credential_adapter_propagates_all_zero_shared_secret() {
+    fn credential_adapter_propagates_an_all_zero_ephemeral() {
         use crate::protocol::DecryptionCredential;
 
         let file_key = FileKey::from_bytes_for_tests([0u8; FILE_KEY_SIZE]);
@@ -951,12 +932,12 @@ mod tests {
             .fill(0);
 
         let credential = X25519Credential {
-            private_key_bytes: Zeroizing::new(sk),
+            private_key: unlocked(sk),
         };
         match credential.unwrap_file_key(&body_bytes, &|_| {}) {
             Err(CryptoError::InvalidFormat(FormatDefect::MalformedRecipientEntry)) => {}
             other => panic!(
-                "adapter must propagate all-zero shared as MalformedRecipientEntry, got {other:?}"
+                "adapter must propagate an all-zero ephemeral as MalformedRecipientEntry, got {other:?}"
             ),
         }
     }
@@ -1050,8 +1031,7 @@ mod tests {
         let (_, pk) = keypair();
         let body = wrap(&file_key, &pk).unwrap();
         assert_eq!(EPHEMERAL_PUBLIC_KEY_OFFSET, 0);
-        assert_eq!(WRAP_NONCE_OFFSET, 32);
-        assert_eq!(WRAPPED_FILE_KEY_OFFSET, 56);
+        assert_eq!(ENVELOPE_OFFSET, 32);
         assert_eq!(body.len(), 104);
     }
 

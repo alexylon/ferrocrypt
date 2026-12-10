@@ -500,9 +500,8 @@ fn native_key_type(type_name: &[u8]) -> Option<KeyType> {
 /// X-Wing seed a key that keeps every §2.5 rule.
 fn breaks_public_key_rules(key_type: KeyType, material: &[u8]) -> bool {
     match key_type {
-        KeyType::X25519 => <&[u8; x25519::PUBLIC_KEY_SIZE]>::try_from(material).is_ok_and(|key| {
-            x25519::is_zero_public_key(key) || !x25519::is_canonical_public_key_encoding(key)
-        }),
+        KeyType::X25519 => <&[u8; x25519::PUBLIC_KEY_SIZE]>::try_from(material)
+            .is_ok_and(|key| !x25519::is_valid_public_key(key)),
         KeyType::X25519MlKem768 => <&[u8; x25519_mlkem768::PUBLIC_KEY_SIZE]>::try_from(material)
             .is_ok_and(|key| !x25519_mlkem768::is_valid_public_key(key)),
     }

@@ -976,7 +976,7 @@ enum Opened {
 
 /// The secret of an unlocked private key, ready to try entries of its type.
 enum Secret {
-    X25519(Zeroizing<[u8; x25519::PRIVATE_KEY_SIZE]>),
+    X25519(x25519::UnlockedPrivateKey),
     X25519MlKem768(Box<x25519_mlkem768::UnlockedPrivateKey>),
 }
 
@@ -1037,12 +1037,12 @@ fn open_credential(root: &Path, credential_id: &str, profile: &Row) -> Opened {
                 .max_lanes(u32::MAX)
                 .max_work(u64::MAX);
             let secret = match open_key_file(&key, &unlock, Some(&any_cost), key_read, &|_| {}) {
-                Ok(OpenedKeyFile::X25519(opened)) => Some(Secret::X25519(opened.secret)),
-                Ok(OpenedKeyFile::X25519MlKem768(opened)) => {
-                    Some(Secret::X25519MlKem768(Box::new(
-                        x25519_mlkem768::UnlockedPrivateKey::from_seed(opened.secret),
-                    )))
-                }
+                Ok(OpenedKeyFile::X25519(opened)) => Some(Secret::X25519(
+                    x25519::UnlockedPrivateKey::from_checked(opened),
+                )),
+                Ok(OpenedKeyFile::X25519MlKem768(opened)) => Some(Secret::X25519MlKem768(
+                    Box::new(x25519_mlkem768::UnlockedPrivateKey::from_checked(opened)),
+                )),
                 Err(CryptoError::KeyFileUnlockFailed) => None,
                 Err(refusal) => return Opened::RefusedKey(format!("{refusal:?}")),
             };

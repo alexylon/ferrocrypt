@@ -40,18 +40,6 @@ pub(crate) const RECIPIENT_FLAG_CRITICAL: u16 = 1 << 0;
 /// zero on the wire; readers reject any entry with a reserved bit set.
 pub(crate) const RECIPIENT_FLAGS_RESERVED_MASK: u16 = !RECIPIENT_FLAG_CRITICAL;
 
-/// Recipient body bytes plus their declared scheme `type_name`. The
-/// type produced by [`crate::protocol::RecipientScheme::wrap_file_key`]
-/// during encryption. Decryption passes only the body bytes to
-/// [`crate::protocol::DecryptionCredential::unwrap_file_key`]. Schemes do not
-/// construct or parse full recipient entries; that is
-/// `protocol.rs`'s responsibility.
-#[derive(Debug, Clone)]
-pub(crate) struct RecipientBody {
-    pub type_name: &'static str,
-    pub bytes: Vec<u8>,
-}
-
 /// A parsed recipient entry per `FORMAT.md` §3.3. Owns its
 /// `type_name` (validated against the §3.3 grammar) and `body` (opaque
 /// to the framing layer; per-recipient modules parse the body).

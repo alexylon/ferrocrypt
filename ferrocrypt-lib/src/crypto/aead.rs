@@ -12,7 +12,7 @@ use chacha20poly1305::{
 use zeroize::Zeroizing;
 
 use crate::CryptoError;
-use crate::crypto::keys::{FILE_KEY_SIZE, FileKey};
+use crate::crypto::keys::{ENCRYPTION_KEY_SIZE, FILE_KEY_SIZE, FileKey, random_bytes};
 
 /// XChaCha20-Poly1305 nonce size for recipient bodies and `private.key`.
 pub const WRAP_NONCE_SIZE: usize = 24;
@@ -24,41 +24,58 @@ pub const TAG_SIZE: usize = 16;
 /// 16-byte Poly1305 tag.
 pub const WRAPPED_FILE_KEY_SIZE: usize = FILE_KEY_SIZE + TAG_SIZE;
 
-/// Seals a [`FileKey`] with XChaCha20-Poly1305. Returns the
-/// 48-byte wrapped form (ciphertext + tag) suitable for placement in
-/// a recipient body. AAD is empty; the containing header MAC authenticates
-/// the recipient fields.
+/// Size of a file-key envelope, `wrap_nonce || wrapped_file_key`: the two
+/// fields every native recipient body ends with (`FORMAT.md` §4).
+pub const FILE_KEY_ENVELOPE_SIZE: usize = WRAP_NONCE_SIZE + WRAPPED_FILE_KEY_SIZE;
+
+/// Seals a [`FileKey`] with XChaCha20-Poly1305 under a fresh random
+/// `wrap_nonce`. Returns the envelope `wrap_nonce || wrapped_file_key`,
+/// where `wrapped_file_key` is the ciphertext and its tag. AAD is empty;
+/// the containing header MAC authenticates the recipient fields.
+///
+/// The nonce is drawn here, so every recipient entry gets its own, as
+/// `FORMAT.md` §2.1 requires.
 pub(crate) fn seal_file_key(
-    wrap_key: &[u8; 32],
-    wrap_nonce: &[u8; WRAP_NONCE_SIZE],
+    wrap_key: &[u8; ENCRYPTION_KEY_SIZE],
     file_key: &FileKey,
-) -> Result<[u8; WRAPPED_FILE_KEY_SIZE], CryptoError> {
+) -> Result<[u8; FILE_KEY_ENVELOPE_SIZE], CryptoError> {
+    let wrap_nonce = random_bytes::<WRAP_NONCE_SIZE>()?;
     let cipher = XChaCha20Poly1305::new(wrap_key.into());
-    let nonce = XNonce::from(*wrap_nonce);
-    let ciphertext = cipher
+    let nonce = XNonce::from(wrap_nonce);
+    let wrapped_file_key = cipher
         .encrypt(&nonce, file_key.expose().as_ref())
         .map_err(|_| crate::error::internal_crypto_failure!("envelope seal failed"))?;
-    ciphertext
-        .as_slice()
-        .try_into()
-        .map_err(|_| crate::error::internal_invariant!("envelope ciphertext size mismatch"))
+    if wrapped_file_key.len() != WRAPPED_FILE_KEY_SIZE {
+        return Err(crate::error::internal_invariant!(
+            "envelope ciphertext size mismatch"
+        ));
+    }
+
+    let mut envelope = [0u8; FILE_KEY_ENVELOPE_SIZE];
+    envelope[..WRAP_NONCE_SIZE].copy_from_slice(&wrap_nonce);
+    envelope[WRAP_NONCE_SIZE..].copy_from_slice(&wrapped_file_key);
+
+    Ok(envelope)
 }
 
-/// Opens an AEAD-wrapped file key. `on_fail` is called on AEAD-tag
-/// mismatch so callers can route the failure to a recipient-specific
-/// variant — typically [`CryptoError::RecipientUnwrapFailed`] with the
-/// recipient's `type_name`, per `FORMAT.md` §3.7.
+/// Opens a file-key envelope that [`seal_file_key`] produced. `on_fail` is
+/// called on AEAD-tag mismatch so callers can route the failure to a
+/// recipient-specific variant — typically
+/// [`CryptoError::RecipientUnwrapFailed`] with the recipient's `type_name`,
+/// per `FORMAT.md` §3.7.
 pub(crate) fn open_file_key(
-    wrap_key: &[u8; 32],
-    wrap_nonce: &[u8; WRAP_NONCE_SIZE],
-    wrapped: &[u8; WRAPPED_FILE_KEY_SIZE],
+    wrap_key: &[u8; ENCRYPTION_KEY_SIZE],
+    envelope: &[u8; FILE_KEY_ENVELOPE_SIZE],
     on_fail: impl FnOnce() -> CryptoError,
 ) -> Result<FileKey, CryptoError> {
+    let mut wrap_nonce = [0u8; WRAP_NONCE_SIZE];
+    wrap_nonce.copy_from_slice(&envelope[..WRAP_NONCE_SIZE]);
+
     let cipher = XChaCha20Poly1305::new(wrap_key.into());
-    let nonce = XNonce::from(*wrap_nonce);
+    let nonce = XNonce::from(wrap_nonce);
     let plaintext = Zeroizing::new(
         cipher
-            .decrypt(&nonce, wrapped.as_ref())
+            .decrypt(&nonce, &envelope[WRAP_NONCE_SIZE..])
             .map_err(|_| on_fail())?,
     );
     let mut out = Zeroizing::new([0u8; FILE_KEY_SIZE]);
@@ -80,7 +97,7 @@ pub(crate) fn open_file_key(
 /// headers (e.g. `private.key` per `FORMAT.md` §8). Callers that do not
 /// need AAD use [`seal_file_key`] instead.
 pub(crate) fn seal_with_aad(
-    wrap_key: &[u8; 32],
+    wrap_key: &[u8; ENCRYPTION_KEY_SIZE],
     wrap_nonce: &[u8; WRAP_NONCE_SIZE],
     plaintext: &[u8],
     aad: &[u8],
@@ -106,7 +123,7 @@ pub(crate) fn seal_with_aad(
 /// Wraps the returned plaintext in [`Zeroizing`] immediately after successful
 /// decryption so the owned allocation is wiped on drop.
 pub(crate) fn open_with_aad(
-    wrap_key: &[u8; 32],
+    wrap_key: &[u8; ENCRYPTION_KEY_SIZE],
     wrap_nonce: &[u8; WRAP_NONCE_SIZE],
     ciphertext: &[u8],
     aad: &[u8],
@@ -131,65 +148,59 @@ pub(crate) fn open_with_aad(
 mod tests {
     use super::*;
 
-    fn test_inputs() -> ([u8; 32], [u8; WRAP_NONCE_SIZE], FileKey) {
-        (
-            [0x42u8; 32],
-            [0x24u8; WRAP_NONCE_SIZE],
-            FileKey::from_bytes_for_tests([0x11u8; FILE_KEY_SIZE]),
-        )
+    const WRAP_KEY: [u8; ENCRYPTION_KEY_SIZE] = [0x42u8; ENCRYPTION_KEY_SIZE];
+
+    fn file_key() -> FileKey {
+        FileKey::from_bytes_for_tests([0x11u8; FILE_KEY_SIZE])
     }
 
-    /// Pins the on-wire wrapped-file-key width (`FORMAT.md` §4.1 /
-    /// §4.2): 32-byte ciphertext plus 16-byte Poly1305 tag.
+    /// Pins the on-wire widths (`FORMAT.md` §4): a 48-byte wrapped file key
+    /// (32-byte ciphertext plus 16-byte Poly1305 tag) after a 24-byte nonce.
     #[test]
-    fn wrapped_file_key_size_is_48() {
+    fn envelope_sizes_are_pinned() {
         assert_eq!(WRAPPED_FILE_KEY_SIZE, 48);
+        assert_eq!(FILE_KEY_ENVELOPE_SIZE, 72);
     }
 
     #[test]
     fn seal_open_round_trip() {
-        let (wrap_key, wrap_nonce, file_key) = test_inputs();
-        let wrapped = seal_file_key(&wrap_key, &wrap_nonce, &file_key).unwrap();
-        let opened = open_file_key(&wrap_key, &wrap_nonce, &wrapped, || {
-            CryptoError::KeyFileUnlockFailed
-        })
-        .unwrap();
-        assert_eq!(opened.expose(), file_key.expose());
+        let envelope = seal_file_key(&WRAP_KEY, &file_key()).unwrap();
+        let opened =
+            open_file_key(&WRAP_KEY, &envelope, || CryptoError::KeyFileUnlockFailed).unwrap();
+        assert_eq!(opened.expose(), file_key().expose());
     }
 
-    /// A flipped ciphertext byte, tag byte, or nonce byte must surface
-    /// the caller-supplied `on_fail` error, never a successful unwrap.
+    /// Every seal draws its own nonce (`FORMAT.md` §2.1), so sealing one
+    /// key twice under one wrap key gives two different envelopes.
+    #[test]
+    fn every_seal_draws_a_fresh_nonce() {
+        let first = seal_file_key(&WRAP_KEY, &file_key()).unwrap();
+        let second = seal_file_key(&WRAP_KEY, &file_key()).unwrap();
+        assert_ne!(first[..WRAP_NONCE_SIZE], second[..WRAP_NONCE_SIZE]);
+    }
+
+    /// A flipped nonce, ciphertext, or tag byte must surface the
+    /// caller-supplied `on_fail` error, never a successful unwrap.
     #[test]
     fn open_rejects_tampered_inputs() {
-        let (wrap_key, wrap_nonce, file_key) = test_inputs();
-        let wrapped = seal_file_key(&wrap_key, &wrap_nonce, &file_key).unwrap();
+        let envelope = seal_file_key(&WRAP_KEY, &file_key()).unwrap();
 
-        for index in [0, WRAPPED_FILE_KEY_SIZE - 1] {
-            let mut tampered = wrapped;
+        for index in [0, WRAP_NONCE_SIZE, FILE_KEY_ENVELOPE_SIZE - 1] {
+            let mut tampered = envelope;
             tampered[index] ^= 0x01;
-            match open_file_key(&wrap_key, &wrap_nonce, &tampered, || {
-                CryptoError::KeyFileUnlockFailed
-            }) {
+            match open_file_key(&WRAP_KEY, &tampered, || CryptoError::KeyFileUnlockFailed) {
                 Err(CryptoError::KeyFileUnlockFailed) => {}
                 other => panic!("expected KeyFileUnlockFailed for byte {index}, got {other:?}"),
             }
         }
-
-        let mut wrong_nonce = wrap_nonce;
-        wrong_nonce[0] ^= 0x01;
-        assert!(
-            open_file_key(&wrap_key, &wrong_nonce, &wrapped, || {
-                CryptoError::KeyFileUnlockFailed
-            })
-            .is_err()
-        );
     }
 
     /// AAD is bound by the construction: the sealed bytes open only
     /// under the identical AAD.
     #[test]
     fn aad_round_trip_and_tamper() {
-        let (wrap_key, wrap_nonce, _) = test_inputs();
+        let wrap_key = WRAP_KEY;
+        let wrap_nonce = [0x24u8; WRAP_NONCE_SIZE];
         let sealed = seal_with_aad(&wrap_key, &wrap_nonce, b"secret", b"aad-bytes", || {
             CryptoError::KeyFileUnlockFailed
         })

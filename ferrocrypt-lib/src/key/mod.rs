@@ -60,15 +60,12 @@ pub enum KeyType {
 }
 
 impl KeyType {
-    /// Looks up a recipient `type_name` among the key types. Both key-file
-    /// parsers dispatch through this one table, so a key type is supported
-    /// by both or by neither (`FORMAT.md` §11).
+    /// Looks up a recipient `type_name` among the key types, through the
+    /// native registry's name table. Both key-file parsers dispatch through
+    /// this one function, so a key type is supported by both or by neither
+    /// (`FORMAT.md` §11).
     pub(crate) fn from_type_name(name: &str) -> Option<Self> {
-        match name {
-            x25519::TYPE_NAME => Some(Self::X25519),
-            x25519_mlkem768::TYPE_NAME => Some(Self::X25519MlKem768),
-            _ => None,
-        }
+        NativeRecipientType::from_type_name(name).and_then(Self::from_recipient_type)
     }
 
     /// Key type whose public key encrypts to `native`, or `None` for a

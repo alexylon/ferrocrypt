@@ -4,6 +4,9 @@ All notable changes to FerroCrypt are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **The desktop app's icon has a slightly darker top, so the shield stands out more sharply.** The bottom of its background is unchanged.
+
 ## [0.5.0] - 2026-12-09
 
 ### Added

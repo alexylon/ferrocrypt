@@ -16,15 +16,15 @@ same layers, drawn as they are, without the glass's light and shadows.
 
 | Colour | Value | Used for |
 |---|---|---|
-| Light tile | sRGB `#425B8A` at the top to `#202D49` at the bottom | the tile in the light look |
+| Light tile | sRGB `#3C5483` at the top to `#202D49` at the bottom | the tile in the light look |
 | Dark tile | sRGB `#293753` to `#141A27` | the tile in the dark look |
 | Steel | sRGB `#F4F7FB` at the top of the shield to `#A2AEBF` at its point | the rim, in both looks |
 | Panel | sRGB `#1B2840` to `#0A1221` | the inside of the shield, in both looks |
 | Cyan | sRGB `#8DF1FF` at the top of the keyhole to `#10BDDA` at its foot | the keyhole, in both looks |
 | Glow | sRGB `#22D3EE`, 34 % in the middle of the keyhole's head, 12 % at 135 units out, none at 300 | the light behind the keyhole, inside the panel only |
 
-Icon Composer eases its gradients, so a quarter of the way down the light tile it draws `#3C537E`,
-not a straight mix of the two ends. The rim's top stands 6.3:1 against the light tile and its
+Icon Composer eases its gradients, so a quarter of the way down the light tile it draws `#374D78`,
+not a straight mix of the two ends. The rim's top stands 7.0:1 against the light tile and its
 bottom 8.3:1 against the panel; the keyhole stands at least 6.5:1 against the panel.
 
 ## Geometry

@@ -955,10 +955,11 @@ impl PrivateKeyDecryptor {
     /// [`CryptoError::HeaderMacFailedAfterUnwrap`],
     /// [`CryptoError::NoSupportedRecipient`], [`CryptoError::PayloadTampered`],
     /// or [`CryptoError::PayloadTruncated`]. `RecipientUnwrapFailed` means the
-    /// private key matched no supported recipient slot, or a recipient body was
-    /// modified; `NoSupportedRecipient` means the file contains no recipient
-    /// type this build can process. Returns [`CryptoError::InputPath`] if the
-    /// encrypted file or the private key file does not exist, and
+    /// private key matched no supported recipient slot, which includes a key
+    /// of another type than [`PrivateKeyDecryptor::key_type`], or a recipient
+    /// body was modified; `NoSupportedRecipient` means the file contains no
+    /// recipient type this build can process. Returns [`CryptoError::InputPath`]
+    /// if the encrypted file or the private key file does not exist, and
     /// [`CryptoError::Io`] for other filesystem failures. Checks that run
     /// after the complete plaintext output is committed can still fail the
     /// call, with [`CryptoError::InvalidInput`] or [`CryptoError::Io`]. In
@@ -1024,7 +1025,7 @@ impl PrivateKeyDecryptor {
             )?,
             OpenedKeyFile::X25519MlKem768(opened) => protocol::decrypt_session(
                 x25519_mlkem768::X25519MlKem768Credential {
-                    private_key: x25519_mlkem768::ExpandedPrivateKey::from_seed(opened.secret),
+                    private_key: x25519_mlkem768::UnlockedPrivateKey::from_seed(opened.secret),
                 },
                 session,
                 output_dir,

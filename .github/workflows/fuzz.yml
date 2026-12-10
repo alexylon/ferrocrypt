@@ -52,7 +52,7 @@ jobs:
           MAX_TOTAL_TIME: ${{ inputs.max_total_time }}
         run: |
           set -euo pipefail
-          # The two integration-level targets iterate an order of
+          # The integration-level decrypt targets iterate an order of
           # magnitude slower than the parser-surface ones — each run
           # stages a file, unlocks a key, and extracts an archive — so
           # they buy fewer iterations per second. They earn their budget

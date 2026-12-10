@@ -4,9 +4,9 @@
 //! are known: how long a `fcr1…` recipient string may be, and how many
 //! bytes a `private.key` may declare for its wrapped secret. Both sit
 //! far below the structural maxima in `FORMAT.md` §7 and §8, because the
-//! native X25519 key pair needs only about 108 characters and 48 bytes.
-//! Callers that must read a key whose material legitimately exceeds a
-//! default raise that cap instead of patching the library.
+//! native key pairs need at most 2,017 characters (`x25519-mlkem768`) and
+//! 48 bytes. Callers that must read a key whose material legitimately
+//! exceeds a default raise that cap instead of patching the library.
 
 use crate::key::private::{
     PRIVATE_KEY_WRAPPED_SECRET_LEN_MAX, PRIVATE_KEY_WRAPPED_SECRET_LOCAL_CAP_DEFAULT,
@@ -66,7 +66,7 @@ impl KeyReadLimits {
         PRIVATE_KEY_WRAPPED_SECRET_LEN_MAX;
 
     /// Default value used by [`KeyReadLimits::default`] for
-    /// `max_recipient_string_chars` (1,024 characters).
+    /// `max_recipient_string_chars` (4,096 characters).
     pub const RECIPIENT_STRING_CHARS_DEFAULT: u32 = RECIPIENT_STRING_LEN_LOCAL_CAP_DEFAULT as u32;
     /// Default value used by [`KeyReadLimits::default`] for
     /// `max_private_key_wrapped_secret_len` (4,096 bytes). Mirrored on

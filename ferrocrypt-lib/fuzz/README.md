@@ -103,12 +103,12 @@ called from both `rust.yml` (every push and pull request) and
 `release.yml` (every tag push, as a release-gate — `build` declares
 `needs: fuzz`). It installs the nightly toolchain + `cargo-fuzz`,
 builds **every** target (catches API drift when a library refactor
-breaks a fuzz target), and then runs each parser-surface target for
-60 seconds. The two integration-level targets (`fuzz_symmetric_decrypt`,
-`fuzz_hybrid_decrypt`) are built but skipped from the per-run loop
-because each iteration runs a full Argon2id derivation. Crashes
-surface as a failing CI run, and a tag push cannot publish artifacts
-unless fuzz passes.
+breaks a fuzz target), and then runs every target: 20 seconds each on a
+push or pull request, 60 seconds each on a tag push. The
+integration-level targets are included: they iterate more slowly, but
+their committed seeds reach the whole open-to-extract path on the first
+iteration. Crashes surface as a failing CI run, and a tag push cannot
+publish artifacts unless fuzz passes.
 
 Corpus files and crash artifacts are saved under `fuzz/corpus/` and
 `fuzz/artifacts/` respectively (both gitignored).

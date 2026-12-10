@@ -8,7 +8,7 @@ use ferrocrypt::{
     ArchiveLimits, CryptoError, Decryptor, Encryptor, IncompleteOutputPolicy, KdfLimit, KdfParams,
     KeyPairGenerator, KeyType, MAGIC, PRIVATE_KEY_FILENAME, PUBLIC_KEY_FILENAME, PrivateKey,
     ProgressEvent, PublicKey, default_encrypted_filename, escape_path_for_display,
-    validate_private_key_file,
+    probe_private_key_type,
 };
 use rpassword::prompt_password;
 use rustyline::DefaultEditor;
@@ -679,8 +679,8 @@ fn check_keygen_conflict(output_dir: &Path) -> Result<(), CryptoError> {
 /// Cheap probe: does this regular file's first 4 bytes match the FerroCrypt
 /// magic? Returns `false` for directories, missing files, and unreadable
 /// files — `Encryptor::write` will surface those as typed errors later.
-/// The redesign deliberately keeps this off the `Decryptor::open` path so
-/// the encrypt flow does not run header validation just to refuse work.
+/// Kept off the `Decryptor::open` path so the encrypt flow does not run
+/// header validation just to refuse work.
 fn input_looks_encrypted(input_path: &Path) -> bool {
     if !input_path.is_file() {
         return false;
@@ -900,7 +900,7 @@ fn run_decrypt(
                         .to_string(),
                 )
             })?;
-            validate_private_key_file(&private_key)?;
+            check_private_key_type(decryptor.key_type(), probe_private_key_type(&private_key)?)?;
             if let Some(limit) = limit {
                 decryptor = decryptor.kdf_limit(limit);
             }
@@ -926,6 +926,37 @@ fn run_decrypt(
 
     print_result(false, &output, start.elapsed());
     Ok(())
+}
+
+/// Refuses a private key whose type differs from that of the file's
+/// recipients: such a key can never open the file, so the passphrase is not
+/// asked for and no slow unlock runs. Both types are read from fields not
+/// yet authenticated, so this is a hint, not a security check.
+fn check_private_key_type(
+    recipient_key_type: KeyType,
+    private_key_type: KeyType,
+) -> Result<(), CryptoError> {
+    if private_key_type == recipient_key_type {
+        return Ok(());
+    }
+
+    Err(CryptoError::InvalidInput(format!(
+        "This file needs a private key of type {}, not {}",
+        key_type_name(recipient_key_type),
+        key_type_name(private_key_type)
+    )))
+}
+
+/// The `keygen --key-type` value that names `key_type`.
+fn key_type_name(key_type: KeyType) -> String {
+    KeyTypeArg::value_variants()
+        .iter()
+        .find(|arg| KeyType::from(**arg) == key_type)
+        .and_then(KeyTypeArg::to_possible_value)
+        .map_or_else(
+            || format!("{key_type:?}"),
+            |value| value.get_name().to_owned(),
+        )
 }
 
 fn run_keygen(output_dir: PathBuf, key_type: KeyType) -> Result<(), CryptoError> {
@@ -1280,6 +1311,24 @@ mod tests {
             EncryptTarget::File(PathBuf::from("out/exact.fcr")).library_output_dir(),
             Path::new("")
         );
+    }
+
+    /// A private key of the file's own type passes, and one of the other
+    /// type is refused with both types named as `keygen --key-type` names
+    /// them.
+    #[test]
+    fn a_private_key_of_another_type_is_refused() {
+        for key_type in [KeyType::X25519, KeyType::X25519MlKem768] {
+            assert!(check_private_key_type(key_type, key_type).is_ok());
+        }
+
+        match check_private_key_type(KeyType::X25519MlKem768, KeyType::X25519) {
+            Err(CryptoError::InvalidInput(message)) => assert_eq!(
+                message,
+                "This file needs a private key of type x25519-mlkem768, not x25519"
+            ),
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
     }
 
     #[test]

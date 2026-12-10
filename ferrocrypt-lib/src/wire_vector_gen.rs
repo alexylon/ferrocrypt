@@ -5183,7 +5183,7 @@ fn small_order_vector_reaches_the_x25519_mlkem768_decapsulation() {
 
     // Any seed gives an X25519 key whose agreement with the vector is zero.
     let seed = zeroize::Zeroizing::new([0x77u8; x25519_mlkem768::PRIVATE_KEY_SIZE]);
-    let private_key = x25519_mlkem768::ExpandedPrivateKey::from_seed(seed);
+    let private_key = x25519_mlkem768::UnlockedPrivateKey::from_seed(seed);
     match x25519_mlkem768::unwrap(&body, &private_key) {
         Err(CryptoError::InvalidFormat(crate::error::FormatDefect::MalformedRecipientEntry)) => {}
         other => panic!("expected the all-zero shared-secret rejection, got {other:?}"),
@@ -9653,7 +9653,7 @@ fn unwrap_any_slot(
             }
             (x25519_mlkem768::TYPE_NAME, _, Some(OpenedKeyFile::X25519MlKem768(opened))) => {
                 let private_key =
-                    x25519_mlkem768::ExpandedPrivateKey::from_seed(opened.secret.clone());
+                    x25519_mlkem768::UnlockedPrivateKey::from_seed(opened.secret.clone());
                 x25519_mlkem768::unwrap(body.try_into().ok()?, &private_key).ok()
             }
             _ => None,

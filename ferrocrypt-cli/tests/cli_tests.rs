@@ -824,9 +824,6 @@ fn test_cli_keygen_prints_recipient() {
     );
 }
 
-/// Reads the canonical `fcr1...` recipient string out of a `public.key` file
-/// the way the CLI's `recipient` subcommand used to. The subcommand was
-/// removed because `public.key` is already a UTF-8 single-line text file.
 /// `keygen -t x25519-mlkem768` makes a post-quantum key pair, whose
 /// recipient string the default limits accept, and its private key decrypts
 /// a file encrypted to that string.
@@ -896,6 +893,9 @@ fn test_cli_post_quantum_keygen_encrypt_decrypt() {
     assert_eq!(content, decrypted_content);
 }
 
+/// Reads the canonical `fcr1...` recipient string out of a `public.key` file
+/// the way the CLI's `recipient` subcommand used to. The subcommand was
+/// removed because `public.key` is already a UTF-8 single-line text file.
 fn read_recipient_from_public_key(public_key: &Path) -> String {
     fs::read_to_string(public_key)
         .expect("read public.key")
@@ -1427,6 +1427,82 @@ fn test_cli_decrypt_recipient_file_without_private_key_fails() {
         stderr.contains("--private-key is required"),
         "expected typed --private-key required message, got: {stderr}"
     );
+}
+
+/// A private key of another type than the file's recipients is refused
+/// before its passphrase is asked for, in both directions, and nothing is
+/// written. No passphrase is given and stdin is null, so a prompt or an
+/// unlock would fail with another message.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "full Argon2id; see file-level note")]
+fn test_cli_decrypt_refuses_a_private_key_of_another_type_before_prompt() {
+    const KEY_TYPES: [&str; 2] = ["x25519-mlkem768", "x25519"];
+    let test_dir = setup_test_dir("cli_decrypt_other_key_type");
+    let input_file = test_dir.join("data.txt");
+    let decrypt_dir = test_dir.join("decrypted");
+    fs::create_dir_all(&decrypt_dir).unwrap();
+    create_test_file(&input_file, "one key type only");
+    let binary = get_binary_path();
+
+    for key_type in KEY_TYPES {
+        let keys_dir = test_dir.join(key_type);
+        fs::create_dir_all(&keys_dir).unwrap();
+        let kg = cli_command(&binary)
+            .args(["keygen", "-t", key_type, "-o"])
+            .arg(&keys_dir)
+            .env("FERROCRYPT_PASSPHRASE", "kp")
+            .output()
+            .expect("keygen");
+        assert!(kg.status.success(), "{key_type} keygen failed");
+    }
+
+    for (recipient_key_type, private_key_type) in
+        [(KEY_TYPES[0], KEY_TYPES[1]), (KEY_TYPES[1], KEY_TYPES[0])]
+    {
+        let encrypt_dir = test_dir.join(format!("encrypted-{recipient_key_type}"));
+        fs::create_dir_all(&encrypt_dir).unwrap();
+        let enc = cli_command(&binary)
+            .arg("encrypt")
+            .arg("-i")
+            .arg(&input_file)
+            .arg("-o")
+            .arg(&encrypt_dir)
+            .arg("-k")
+            .arg(test_dir.join(recipient_key_type).join("public.key"))
+            .output()
+            .expect("encrypt");
+        assert!(
+            enc.status.success(),
+            "encrypt to {recipient_key_type} failed"
+        );
+
+        let dec = cli_command(&binary)
+            .arg("decrypt")
+            .arg("-i")
+            .arg(encrypt_dir.join("data.fcr"))
+            .arg("-o")
+            .arg(&decrypt_dir)
+            .arg("-K")
+            .arg(test_dir.join(private_key_type).join("private.key"))
+            .env_remove("FERROCRYPT_PASSPHRASE")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("decrypt with a key of another type");
+        assert!(!dec.status.success());
+        let stderr = String::from_utf8_lossy(&dec.stderr);
+        let expected = format!(
+            "This file needs a private key of type {recipient_key_type}, not {private_key_type}"
+        );
+        assert!(
+            stderr.contains(&expected),
+            "expected the key-type refusal, got: {stderr}"
+        );
+        assert_eq!(
+            fs::read_dir(&decrypt_dir).unwrap().count(),
+            0,
+            "a refused decrypt must write nothing"
+        );
+    }
 }
 
 #[test]
@@ -3332,11 +3408,11 @@ fn test_cli_decrypt_rejects_public_key_as_private() {
 
 #[test]
 #[cfg_attr(not(debug_assertions), ignore = "full Argon2id; see file-level note")]
-fn test_cli_decrypt_wrong_key_type_rejects_before_prompt() {
-    // `validate_private_key_file` must fire before the passphrase prompt:
-    // if it didn't, this command would hang on a hidden-input prompt because
-    // stdin is null and FERROCRYPT_PASSPHRASE is unset.
-    let test_dir = setup_test_dir("cli_wrong_key_type_before_prompt");
+fn test_cli_decrypt_public_key_as_private_key_rejects_before_prompt() {
+    // `probe_private_key_type` must refuse before the passphrase prompt: if
+    // it did not, the prompt would fail with "No passphrase provided",
+    // because stdin is null and FERROCRYPT_PASSPHRASE is unset.
+    let test_dir = setup_test_dir("cli_public_key_as_private_key_before_prompt");
     let keys_dir = test_dir.join("keys");
     let input_file = test_dir.join("data.txt");
     let encrypt_dir = test_dir.join("encrypted");
@@ -3379,10 +3455,10 @@ fn test_cli_decrypt_wrong_key_type_rejects_before_prompt() {
     assert!(!dec.status.success());
     let stderr = String::from_utf8_lossy(&dec.stderr);
     // Whatever the exact wording, the failure must NOT be the no-passphrase
-    // prompt error — that would mean `validate_private_key_file` was bypassed.
+    // prompt error — that would mean `probe_private_key_type` was bypassed.
     assert!(
         !stderr.contains("No passphrase provided"),
-        "expected validate_private_key_file to reject before prompt; got: {stderr}"
+        "expected probe_private_key_type to reject before prompt; got: {stderr}"
     );
 }
 

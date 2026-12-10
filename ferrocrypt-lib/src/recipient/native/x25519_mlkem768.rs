@@ -115,8 +115,9 @@ fn parse_public_key(bytes: &[u8; PUBLIC_KEY_SIZE]) -> Option<EncapsulationKey> {
 
 /// `true` when `bytes` is an X-Wing public key every reader accepts (see
 /// [`parse_public_key`]). Every public-key ingress and the recipient-string
-/// writer call this, so a key that [`wrap`] would refuse cannot become a
-/// `PublicKey` value, a recipient string, or a fingerprint.
+/// writer call this, so a key that breaks these rules cannot become a
+/// `PublicKey` value, a recipient string, or a fingerprint. A small-order
+/// X25519 half passes them, as an `x25519` key does; [`wrap`] refuses it.
 pub(crate) fn is_valid_public_key(bytes: &[u8; PUBLIC_KEY_SIZE]) -> bool {
     parse_public_key(bytes).is_some()
 }
@@ -199,15 +200,17 @@ pub(crate) fn wrap(
     Ok(body)
 }
 
-/// An `x25519-mlkem768` private key expanded from its 32-byte seed once,
-/// rather than once per recipient slot: the X-Wing decapsulation key, which
-/// wipes the seed it holds on drop, and the public key the seed yields.
-pub(crate) struct ExpandedPrivateKey {
+/// An `x25519-mlkem768` private key ready for the slot loop: the X-Wing
+/// decapsulation key, which wipes the seed it holds on drop, and the public
+/// key the seed yields, computed once rather than once per recipient slot.
+/// The `x-wing` crate keeps only the seed, so each decapsulation expands it
+/// again into the ML-KEM-768 and X25519 secret keys.
+pub(crate) struct UnlockedPrivateKey {
     decapsulation_key: DecapsulationKeyRejectNonContrib,
     public_key: [u8; PUBLIC_KEY_SIZE],
 }
 
-impl ExpandedPrivateKey {
+impl UnlockedPrivateKey {
     /// Expands `seed`, which is wiped when this call drops it.
     pub(crate) fn from_seed(seed: Zeroizing<[u8; PRIVATE_KEY_SIZE]>) -> Self {
         let decapsulation_key = DecapsulationKeyRejectNonContrib::new((&*seed).into());
@@ -221,7 +224,7 @@ impl ExpandedPrivateKey {
 }
 
 /// Opens an `x25519-mlkem768` recipient body and recovers a candidate
-/// `file_key` using the recipient's expanded private key.
+/// `file_key` using the recipient's unlocked private key.
 ///
 /// Two failure classes, deliberately distinguished:
 ///
@@ -245,7 +248,7 @@ impl ExpandedPrivateKey {
 /// until the header MAC also verifies.
 pub(crate) fn unwrap(
     body: &[u8; BODY_LENGTH],
-    private_key: &ExpandedPrivateKey,
+    private_key: &UnlockedPrivateKey,
 ) -> Result<FileKey, CryptoError> {
     // Repeated here so the X25519 rule holds for any caller, not only for
     // bodies that reached this function through the §3.7 preflight.
@@ -325,9 +328,9 @@ impl<'a> crate::protocol::RecipientScheme for X25519MlKem768Recipient<'a> {
 }
 
 /// Decrypt-side handle for the `x25519-mlkem768` recipient. Owns the
-/// expanded private key, whose seed is wiped on drop.
+/// unlocked private key, whose seed is wiped on drop.
 pub(crate) struct X25519MlKem768Credential {
-    pub private_key: ExpandedPrivateKey,
+    pub private_key: UnlockedPrivateKey,
 }
 
 impl crate::protocol::DecryptionCredential for X25519MlKem768Credential {
@@ -473,7 +476,7 @@ mod tests {
         let (secret, public) = keypair();
         let file_key = FileKey::from_bytes_for_tests([0x42u8; FILE_KEY_SIZE]);
         let body = wrap(&file_key, &public).unwrap();
-        let recovered = unwrap(&body, &ExpandedPrivateKey::from_seed(secret)).unwrap();
+        let recovered = unwrap(&body, &UnlockedPrivateKey::from_seed(secret)).unwrap();
         assert_eq!(recovered.expose(), file_key.expose());
     }
 
@@ -483,7 +486,7 @@ mod tests {
         let (other_secret, _) = keypair();
         let file_key = FileKey::from_bytes_for_tests([0x42u8; FILE_KEY_SIZE]);
         let body = wrap(&file_key, &public).unwrap();
-        match unwrap(&body, &ExpandedPrivateKey::from_seed(other_secret)) {
+        match unwrap(&body, &UnlockedPrivateKey::from_seed(other_secret)) {
             Err(CryptoError::RecipientUnwrapFailed { type_name }) => {
                 assert_eq!(type_name, TYPE_NAME)
             }
@@ -497,7 +500,7 @@ mod tests {
     #[test]
     fn tampering_with_any_field_fails_authentication() {
         let (secret, public) = keypair();
-        let private_key = ExpandedPrivateKey::from_seed(secret);
+        let private_key = UnlockedPrivateKey::from_seed(secret);
         let file_key = FileKey::from_bytes_for_tests([0x24u8; FILE_KEY_SIZE]);
         let body = wrap(&file_key, &public).unwrap();
         for offset in [
@@ -526,7 +529,7 @@ mod tests {
         let file_key = FileKey::from_bytes_for_tests([0x42u8; FILE_KEY_SIZE]);
         let body = wrap(&file_key, &public).unwrap();
         let credential = X25519MlKem768Credential {
-            private_key: ExpandedPrivateKey::from_seed(other_secret),
+            private_key: UnlockedPrivateKey::from_seed(other_secret),
         };
         assert!(
             credential
@@ -546,7 +549,7 @@ mod tests {
         let file_key = FileKey::from_bytes_for_tests([0x42u8; FILE_KEY_SIZE]);
         let body = wrap(&file_key, &public).unwrap();
         let credential = X25519MlKem768Credential {
-            private_key: ExpandedPrivateKey::from_seed(secret),
+            private_key: UnlockedPrivateKey::from_seed(secret),
         };
         let mut small_order = body;
         small_order[CIPHERTEXT_SIZE - x25519::PUBLIC_KEY_SIZE..CIPHERTEXT_SIZE]
@@ -594,7 +597,7 @@ mod tests {
             .copy_from_slice(&SMALL_ORDER_X25519);
         validate_body_preflight(&body).expect("the preflight does not screen small order");
         malformed_entry(
-            unwrap(&body, &ExpandedPrivateKey::from_seed(secret)),
+            unwrap(&body, &UnlockedPrivateKey::from_seed(secret)),
             "a small-order value",
         );
     }

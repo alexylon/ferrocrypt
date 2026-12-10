@@ -73,10 +73,10 @@ use crate::{ProgressEvent, UnauthenticatedRecipientMode};
 ///
 /// `on_event` lets schemes whose wrap step is expensive (today only
 /// `argon2id`) emit [`ProgressEvent::DerivingPassphraseWrapKey`] at the
-/// actual KDF call site. Schemes whose wrap is cheap (X25519: one
-/// scalar mult + one HKDF, sub-millisecond) must ignore the parameter
-/// — emitting from them would lie about a long pause that never
-/// happens.
+/// actual KDF call site. Schemes whose wrap is cheap (the public-key
+/// schemes: one key agreement or encapsulation + one HKDF,
+/// sub-millisecond) must ignore the parameter — emitting from them would
+/// lie about a long pause that never happens.
 pub(crate) trait RecipientScheme {
     const TYPE_NAME: &'static str;
     const MIXING_RULE: NativeMixingRule;
@@ -85,8 +85,8 @@ pub(crate) trait RecipientScheme {
     /// [`encrypt`] on every recipient before any filesystem, archive,
     /// or key work. `argon2id` validates its caller-supplied
     /// [`crate::KdfParams`] against shared structural bounds and resource
-    /// policy, plus the writer-only memory floor;
-    /// `x25519` carries no such parameters and accepts. Required
+    /// policy, plus the writer-only memory floor; the public-key
+    /// schemes carry no such parameters and accept. Required
     /// rather than defaulted so a future scheme must decide
     /// explicitly.
     fn validate_for_write(&self) -> Result<(), CryptoError>;
@@ -116,8 +116,9 @@ pub(crate) trait RecipientScheme {
 ///
 /// `on_event` lets schemes whose unwrap step is expensive (today only
 /// `argon2id`) emit [`ProgressEvent::DerivingPassphraseWrapKey`] at the
-/// actual KDF call site. Schemes whose unwrap is cheap (X25519: one
-/// scalar mult + one HKDF, sub-millisecond) must ignore the parameter.
+/// actual KDF call site. Schemes whose unwrap is cheap (the public-key
+/// schemes: one key agreement or decapsulation + one HKDF,
+/// sub-millisecond) must ignore the parameter.
 pub(crate) trait DecryptionCredential {
     const TYPE_NAME: &'static str;
     /// File mode this credential scheme can decrypt. Used by the
@@ -225,7 +226,7 @@ pub(crate) fn encrypt<R: RecipientScheme>(
     // own work-boundary event from inside `wrap_file_key`. For the
     // passphrase-only case, that's exactly one
     // `DerivingPassphraseWrapKey` immediately before Argon2id; for
-    // pure X25519 wrapping (sub-millisecond), no event fires until
+    // public-key wrapping (sub-millisecond), no event fires until
     // `Encrypting` below — which is what the orchestrator wants:
     // signal what the user can perceive, stay silent for what they
     // can't.
@@ -515,7 +516,7 @@ pub(crate) fn decrypt<I: DecryptionCredential>(
 ///
 /// Iterates every supported recipient slot in declared order before
 /// emitting a final verdict. The slot loop is identical for the
-/// single-candidate (passphrase) and multi-candidate (X25519) cases —
+/// single-candidate (passphrase) and multi-candidate (public-key) cases —
 /// the passphrase path is just a slot loop of length 1. Visiting every
 /// supported slot, rather than short-circuiting on the first MAC
 /// match, reduces disclosure of the matching slot's position through timing
@@ -525,7 +526,7 @@ pub(crate) fn decrypt<I: DecryptionCredential>(
 ///
 /// The credential is taken by value and dropped as soon as the slot loop
 /// ends, so the long-lived secret it holds — a passphrase or a private
-/// scalar — is scrubbed before the attacker-supplied payload is decrypted
+/// key — is scrubbed before the attacker-supplied payload is decrypted
 /// and extracted. Only the derived payload key outlives that point.
 pub(crate) fn decrypt_session<I: DecryptionCredential>(
     credential: I,
@@ -627,7 +628,7 @@ pub(crate) fn decrypt_session<I: DecryptionCredential>(
 
     // The slot loop was the credential's last use. Everything below runs on
     // attacker-supplied bytes and needs only the payload key, so the
-    // passphrase or private scalar is scrubbed here rather than whenever the
+    // passphrase or private key is scrubbed here rather than whenever the
     // caller happens to return.
     drop(credential);
 
@@ -1381,7 +1382,7 @@ mod tests {
         )
     }
 
-    /// The credential — a passphrase or a private scalar — must be scrubbed
+    /// The credential — a passphrase or a private key — must be scrubbed
     /// once the recipient slot loop is over, before the attacker-supplied
     /// payload is decrypted and extracted. Only the derived payload key is
     /// needed from that point on.
@@ -1389,7 +1390,8 @@ mod tests {
     /// `ProgressEvent::Decrypting` is emitted at the start of the payload
     /// phase, so a credential whose `Drop` records itself proves the ordering:
     /// the flag must already be set when that event fires. The drop lives in
-    /// the generic slot-loop code, so this covers the X25519 credential too.
+    /// the generic slot-loop code, so this covers the public-key credentials
+    /// too.
     #[test]
     fn credential_is_dropped_before_the_payload_phase() -> Result<(), CryptoError> {
         use std::cell::Cell;

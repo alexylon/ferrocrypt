@@ -653,7 +653,9 @@ pub enum CryptoError {
     /// modified file. The `type_name` is not shown.
     #[error("{}", recipient_unwrap_message(type_name))]
     RecipientUnwrapFailed {
-        /// Recipient type name whose body failed to unwrap.
+        /// Recipient type name of the credential, whose slots failed to
+        /// unwrap. A private key of another key type than the file's
+        /// recipients tries no slot and still names its own type.
         type_name: String,
     },
     /// The recipient list contains a `recipient_flags.critical = 1`

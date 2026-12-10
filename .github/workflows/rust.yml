@@ -37,6 +37,11 @@ jobs:
           fi
           echo "skip=$skip" >> "$GITHUB_OUTPUT"
 
+  # The workspace tests, clippy, and the desktop app checks share one job for
+  # each operating system, and on macOS the file-system lanes join them. GitHub
+  # has few macOS machines and cancels a job that waits too long for one, so
+  # this is the only job of a run that needs a macOS machine. A check that
+  # fails does not stop the checks after it, so every failure shows.
   build:
     needs: release-commit
     if: needs.release-commit.outputs.skip != 'true'
@@ -45,16 +50,22 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
-      - name: Install stable toolchain
+      - name: Install stable toolchain with clippy
         uses: dtolnay/rust-toolchain@efcb852328a9f50117170cc43094fb6f09eaf1ae # stable
         with:
           toolchain: stable
+          components: clippy
 
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: |
+            .
+            ferrocrypt-desktop
 
       - name: Build workspace
         run: cargo build --verbose
@@ -94,6 +105,146 @@ jobs:
         env:
           FERROCRYPT_REQUIRE_WINDOWS_SYMLINK_TESTS: "1"
         run: cargo test --verbose -- --test-threads=1 --include-ignored --skip regenerate_fixtures --skip regenerate_suite_vectors --skip regenerate_wire_corpus --skip round_trip_file_larger_than_4gib
+
+      # The macOS lanes of the `fs_matrix` job below run here, so that a run
+      # needs only one macOS machine. Each mounts a volume and runs the
+      # fs-matrix smoke tests on it, as that job describes.
+      #
+      # Case-sensitive APFS: distinct case-only-different filenames
+      # are no longer the same file. Catches regressions in
+      # extraction's ASCII-case-insensitive dedup that a default
+      # macOS runner can't reach.
+      - name: Test on case-sensitive APFS (macOS)
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        timeout-minutes: 15
+        run: |
+          hdiutil create -size 200m -fs "Case-sensitive APFS" -volname FCAFsMatrix /tmp/fsmatrix.dmg
+          hdiutil attach /tmp/fsmatrix.dmg
+          FERROCRYPT_FS_MATRIX_DIR=/Volumes/FCAFsMatrix cargo test -p ferrocrypt --test archive_fs_matrix -- --ignored --test-threads=1 --nocapture
+
+      # macOS exFAT: the Apple exFAT driver has no
+      # renameatx_np(RENAME_EXCL), so decrypt promotion and encrypt
+      # finalization take the claim-then-rename fallback here. This
+      # is the "decrypt onto a USB stick on a Mac" scenario; the
+      # Linux and Windows exFAT lanes use different kernel drivers
+      # that never reach the fallback.
+      # The volume name MUST stay at 11 characters or fewer: exFAT
+      # labels are capped there, and macOS silently drops a longer
+      # label and mounts the volume at "/Volumes/NO NAME", so the
+      # lane would point FERROCRYPT_FS_MATRIX_DIR at a nonexistent
+      # path.
+      - name: Test on exFAT (macOS)
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        timeout-minutes: 15
+        run: |
+          hdiutil create -size 200m -fs ExFAT -volname FCAFSMEXFAT /tmp/fsmatrix-exfat.dmg
+          hdiutil attach /tmp/fsmatrix-exfat.dmg
+          FERROCRYPT_FS_MATRIX_DIR=/Volumes/FCAFSMEXFAT cargo test -p ferrocrypt --test archive_fs_matrix -- --ignored --test-threads=1 --nocapture
+
+      # macOS loopback SMB, the "decrypt onto a NAS share from a Mac"
+      # scenario. The macOS SMB client has no
+      # renameatx_np(RENAME_EXCL) and the share has no hard links, so
+      # encrypt finalization and decrypt promotion take the
+      # claim-then-rename fallback. smbfs refuses F_FULLFSYNC on a
+      # directory, so directory flushes take their fallback to plain
+      # fsync, which no other lane reaches. A file's F_FULLFSYNC
+      # succeeds on this server, so the unit tests in fs/atomic.rs
+      # cover the file-flush fallback instead. The share is served
+      # by macOS's own SMB server on the runner and mounted back over
+      # loopback, so no second machine is involved.
+      #
+      # macOS keeps an SMB hash only of a password set after SMB-NT
+      # is turned on for the user, so the lane creates its own user
+      # and sets its password again once SMB-NT is on. The server
+      # is loaded only when it is not loaded already, as loading a
+      # loaded service fails.
+      - name: Test on an SMB share (macOS)
+        id: smb
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        timeout-minutes: 15
+        run: |
+          sudo sysadminctl -addUser fcrsmb -password fcrtest
+          sudo pwpolicy -u fcrsmb -sethashtypes SMB-NT on
+          sudo dscl . -passwd /Users/fcrsmb fcrtest
+          sudo mkdir -p /Users/Shared/fcr-smb
+          sudo chown fcrsmb:staff /Users/Shared/fcr-smb
+          sudo launchctl list com.apple.smbd > /dev/null 2>&1 \
+            || sudo launchctl load -w /System/Library/LaunchDaemons/com.apple.smbd.plist
+          sudo launchctl start com.apple.smbd
+          sudo sharing -a /Users/Shared/fcr-smb -S FCRSHARE -s 001 -g 000 -n FCRSHARE
+          # launchd opens port 445 for smbd, normally as the load
+          # returns; mounting before that fails with a connection
+          # refusal, so wait for the port first.
+          for _ in $(seq 1 30); do
+            nc -z 127.0.0.1 445 && break
+            sleep 1
+          done
+          mkdir -p /tmp/smb-mnt
+          mount_smbfs '//fcrsmb:fcrtest@127.0.0.1/FCRSHARE' /tmp/smb-mnt
+          FERROCRYPT_FS_MATRIX_DIR=/tmp/smb-mnt cargo test -p ferrocrypt --test archive_fs_matrix -- --ignored --test-threads=1 --nocapture
+
+      # The macOS SMB server writes no log file of its own.
+      - name: Show SMB server diagnostics
+        if: ${{ failure() && steps.smb.outcome == 'failure' }}
+        run: |
+          sudo sharing -l || true
+          sudo launchctl list com.apple.smbd || true
+          sudo pwpolicy -u fcrsmb -gethashtypes || true
+          sudo log show --last 10m --style compact \
+            --predicate 'process == "smbd" OR process == "mount_smbfs" OR process == "NetAuthSysAgent" OR sender == "smbfs"' \
+            | tail -100 || true
+
+      - name: Unmount the test volumes (macOS)
+        if: ${{ always() && runner.os == 'macOS' }}
+        run: |
+          hdiutil detach /Volumes/FCAFsMatrix || true
+          hdiutil detach /Volumes/FCAFSMEXFAT || true
+          umount /tmp/smb-mnt || true
+
+      - name: Run clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run clippy with the unstable-fuzzing feature
+        if: ${{ !cancelled() }}
+        run: cargo clippy --package ferrocrypt --features unstable-fuzzing --all-targets -- -D warnings
+
+      # Without these libraries every desktop step below would fail for the
+      # same reason, so they are skipped when this step fails.
+      - name: Install Slint system dependencies (Ubuntu)
+        id: slint_deps
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig-dev \
+            libfreetype-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libwayland-dev
+
+      - name: Clippy ferrocrypt-desktop
+        if: ${{ !cancelled() && steps.slint_deps.outcome != 'failure' }}
+        working-directory: ferrocrypt-desktop
+        run: cargo clippy --all-targets -- -D warnings
+
+      # The development-only build an agent drives; each OS has its own dialog code.
+      - name: Clippy ferrocrypt-desktop with the mcp feature
+        if: ${{ !cancelled() && steps.slint_deps.outcome != 'failure' }}
+        working-directory: ferrocrypt-desktop
+        run: cargo clippy --all-targets --features mcp -- -D warnings
+
+      - name: Build ferrocrypt-desktop
+        if: ${{ !cancelled() && steps.slint_deps.outcome != 'failure' }}
+        working-directory: ferrocrypt-desktop
+        run: cargo build --verbose
+
+      - name: Test ferrocrypt-desktop
+        if: ${{ !cancelled() && steps.slint_deps.outcome != 'failure' }}
+        working-directory: ferrocrypt-desktop
+        timeout-minutes: 15
+        run: cargo test --verbose -- --test-threads=1
 
   # The static Linux CLI artifacts are built against musl, a different C
   # library from the glibc every other Linux lane uses, and the aarch64
@@ -258,32 +409,6 @@ jobs:
           cargo doc --no-deps --package ferrocrypt-cli
           cargo doc --workspace --no-deps --exclude ferrocrypt-cli
 
-  clippy:
-    needs: release-commit
-    if: needs.release-commit.outputs.skip != 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-
-      - name: Install stable toolchain with clippy
-        uses: dtolnay/rust-toolchain@efcb852328a9f50117170cc43094fb6f09eaf1ae # stable
-        with:
-          toolchain: stable
-          components: clippy
-
-      - name: Cache cargo artifacts
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-
-      - name: Run clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Run clippy with the unstable-fuzzing feature
-        run: cargo clippy --package ferrocrypt --features unstable-fuzzing --all-targets -- -D warnings
-
   audit:
     needs: release-commit
     if: needs.release-commit.outputs.skip != 'true'
@@ -404,58 +529,6 @@ jobs:
       - name: Check the public API against the baseline
         run: cargo semver-checks --package ferrocrypt --baseline-version "$SEMVER_BASELINE"
 
-  desktop:
-    needs: release-commit
-    if: needs.release-commit.outputs.skip != 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-
-      - name: Install stable toolchain with clippy
-        uses: dtolnay/rust-toolchain@efcb852328a9f50117170cc43094fb6f09eaf1ae # stable
-        with:
-          toolchain: stable
-          components: clippy
-
-      - name: Cache cargo artifacts
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-        with:
-          workspaces: ferrocrypt-desktop
-
-      - name: Install Slint system dependencies (Ubuntu)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libfontconfig-dev \
-            libfreetype-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libxkbcommon-dev \
-            libwayland-dev
-
-      - name: Clippy ferrocrypt-desktop
-        working-directory: ferrocrypt-desktop
-        run: cargo clippy --all-targets -- -D warnings
-
-      # The development-only build an agent drives; each OS has its own dialog code.
-      - name: Clippy ferrocrypt-desktop with the mcp feature
-        working-directory: ferrocrypt-desktop
-        run: cargo clippy --all-targets --features mcp -- -D warnings
-
-      - name: Build ferrocrypt-desktop
-        working-directory: ferrocrypt-desktop
-        run: cargo build --verbose
-
-      - name: Test ferrocrypt-desktop
-        working-directory: ferrocrypt-desktop
-        run: cargo test --verbose -- --test-threads=1
-
   fuzz:
     needs: release-commit
     if: needs.release-commit.outputs.skip != 'true'
@@ -474,7 +547,8 @@ jobs:
   # matrix above already covers the named supported filesystems
   # (ext4/APFS-CI/NTFS). These lanes qualify named-set variants and
   # retain compatibility and hardening coverage elsewhere; a lane's
-  # presence does not expand the strong set in THREAT_MODEL.md.
+  # presence does not expand the strong set in THREAT_MODEL.md. The macOS
+  # lanes run in the `build` job, so that a run needs only one macOS machine.
   fs_matrix:
     needs: release-commit
     if: needs.release-commit.outputs.skip != 'true'
@@ -482,35 +556,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Case-sensitive APFS: distinct case-only-different filenames
-          # are no longer the same file. Catches regressions in
-          # extraction's ASCII-case-insensitive dedup that a default
-          # macOS runner can't reach.
-          - name: macos-apfs-cs
-            os: macos-latest
-            mount_setup: |
-              hdiutil create -size 200m -fs "Case-sensitive APFS" -volname FCAFsMatrix /tmp/fsmatrix.dmg
-              hdiutil attach /tmp/fsmatrix.dmg
-              echo "FERROCRYPT_FS_MATRIX_DIR=/Volumes/FCAFsMatrix" >> "$GITHUB_ENV"
-            mount_teardown: hdiutil detach /Volumes/FCAFsMatrix || true
-          # macOS exFAT: the Apple exFAT driver has no
-          # renameatx_np(RENAME_EXCL), so decrypt promotion and encrypt
-          # finalization take the claim-then-rename fallback here. This
-          # is the "decrypt onto a USB stick on a Mac" scenario; the
-          # Linux and Windows exFAT lanes use different kernel drivers
-          # that never reach the fallback.
-          # The volume name MUST stay at 11 characters or fewer: exFAT
-          # labels are capped there, and macOS silently drops a longer
-          # label and mounts the volume at "/Volumes/NO NAME", so the
-          # lane would point FERROCRYPT_FS_MATRIX_DIR at a nonexistent
-          # path.
-          - name: macos-exfat
-            os: macos-latest
-            mount_setup: |
-              hdiutil create -size 200m -fs ExFAT -volname FCAFSMEXFAT /tmp/fsmatrix-exfat.dmg
-              hdiutil attach /tmp/fsmatrix-exfat.dmg
-              echo "FERROCRYPT_FS_MATRIX_DIR=/Volumes/FCAFSMEXFAT" >> "$GITHUB_ENV"
-            mount_teardown: hdiutil detach /Volumes/FCAFSMEXFAT || true
           # Linux btrfs: copy-on-write semantics, snapshot-aware.
           # Different inode allocator and rename behavior than ext4.
           - name: linux-btrfs
@@ -587,46 +632,6 @@ jobs:
               Format-Volume -DriveLetter $part.DriveLetter -FileSystem exFAT -Confirm:$false | Out-Null
               "FERROCRYPT_FS_MATRIX_DIR=$($part.DriveLetter):\" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
             mount_teardown: Dismount-VHD -Path C:\fsmatrix.vhd -ErrorAction SilentlyContinue
-          # macOS loopback SMB, the "decrypt onto a NAS share from a Mac"
-          # scenario. The macOS SMB client has no
-          # renameatx_np(RENAME_EXCL) and the share has no hard links, so
-          # encrypt finalization and decrypt promotion take the
-          # claim-then-rename fallback. smbfs refuses F_FULLFSYNC on a
-          # directory, so directory flushes take their fallback to plain
-          # fsync, which no other lane reaches. A file's F_FULLFSYNC
-          # succeeds on this server, so the unit tests in fs/atomic.rs
-          # cover the file-flush fallback instead. The share is served
-          # by macOS's own SMB server on the runner and mounted back over
-          # loopback, so no second machine is involved.
-          #
-          # macOS keeps an SMB hash only of a password set after SMB-NT
-          # is turned on for the user, so the lane creates its own user
-          # and sets its password again once SMB-NT is on. The server
-          # is loaded only when it is not loaded already, as loading a
-          # loaded service fails.
-          - name: macos-smb
-            os: macos-latest
-            mount_setup: |
-              sudo sysadminctl -addUser fcrsmb -password fcrtest
-              sudo pwpolicy -u fcrsmb -sethashtypes SMB-NT on
-              sudo dscl . -passwd /Users/fcrsmb fcrtest
-              sudo mkdir -p /Users/Shared/fcr-smb
-              sudo chown fcrsmb:staff /Users/Shared/fcr-smb
-              sudo launchctl list com.apple.smbd > /dev/null 2>&1 \
-                || sudo launchctl load -w /System/Library/LaunchDaemons/com.apple.smbd.plist
-              sudo launchctl start com.apple.smbd
-              sudo sharing -a /Users/Shared/fcr-smb -S FCRSHARE -s 001 -g 000 -n FCRSHARE
-              # launchd opens port 445 for smbd, normally as the load
-              # returns; mounting before that fails with a connection
-              # refusal, so wait for the port first.
-              for _ in $(seq 1 30); do
-                nc -z 127.0.0.1 445 && break
-                sleep 1
-              done
-              mkdir -p /tmp/smb-mnt
-              mount_smbfs '//fcrsmb:fcrtest@127.0.0.1/FCRSHARE' /tmp/smb-mnt
-              echo "FERROCRYPT_FS_MATRIX_DIR=/tmp/smb-mnt" >> "$GITHUB_ENV"
-            mount_teardown: umount /tmp/smb-mnt || true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -645,17 +650,6 @@ jobs:
 
       - name: Run fs-matrix smoke tests
         run: cargo test -p ferrocrypt --test archive_fs_matrix -- --ignored --test-threads=1 --nocapture
-
-      # The macOS SMB server writes no log file of its own.
-      - name: Show SMB server diagnostics
-        if: failure() && matrix.name == 'macos-smb'
-        run: |
-          sudo sharing -l || true
-          sudo launchctl list com.apple.smbd || true
-          sudo pwpolicy -u fcrsmb -gethashtypes || true
-          sudo log show --last 10m --style compact \
-            --predicate 'process == "smbd" OR process == "mount_smbfs" OR process == "NetAuthSysAgent" OR sender == "smbfs"' \
-            | tail -100 || true
 
       - name: Unmount target filesystem
         if: always()

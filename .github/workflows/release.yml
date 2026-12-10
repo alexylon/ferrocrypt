@@ -17,6 +17,12 @@ env:
   PUBLISHED_CRATES: ferrocrypt ferrocrypt-cli
   # The snapcraft channel both the snap build and the upload install from.
   SNAPCRAFT_CHANNEL: 9.x/stable
+  # The cargo-bundle both desktop builds install. 0.12.0 rejects
+  # `osx_minimum_system_version` and `osx_info_plist_exts` in
+  # ferrocrypt-desktop/Cargo.toml and expects `minimum_system_version` and
+  # `info_plist_exts` under `[package.metadata.bundle.osx]` instead. Move both
+  # keys before raising the version here and in README.md.
+  CARGO_BUNDLE_VERSION: 0.11.0
 
 jobs:
   # Release gate: the full CI suite (workspace lib + CLI tests on three
@@ -171,16 +177,13 @@ jobs:
       # One target's failure must not cancel the others: a tag build is
       # expensive to reach and every remaining artifact is evidence about
       # what went wrong. Nothing incomplete can escape, because `publish`,
-      # and `release` after it, require the whole matrix to have succeeded.
+      # and `release` after it, require the whole matrix and `build-macos` to
+      # have succeeded.
       fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
-          - target: x86_64-apple-darwin
-            os: macos-latest
-          - target: aarch64-apple-darwin
-            os: macos-latest
           - target: x86_64-pc-windows-msvc
             os: windows-latest
           # Statically linked Linux CLI builds. They carry their own C
@@ -219,14 +222,9 @@ jobs:
         if: runner.os == 'Linux' && !matrix.cli_only
         run: sudo apt-get update && sudo apt-get install -y libfontconfig-dev libfreetype-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libssl-dev
 
-      # cargo-bundle 0.12.0 rejects `osx_minimum_system_version` and
-      # `osx_info_plist_exts` in ferrocrypt-desktop/Cargo.toml and expects
-      # `minimum_system_version` and `info_plist_exts` under
-      # `[package.metadata.bundle.osx]` instead. Move both keys before raising
-      # the version here and in README.md.
       - name: Install cargo-bundle
         if: ${{ !matrix.cli_only }}
-        run: cargo install cargo-bundle --version 0.11.0 --locked
+        run: cargo install cargo-bundle --version ${{ env.CARGO_BUNDLE_VERSION }} --locked
 
       # ── CLI (workspace member) ──────────────────────────────────────────
 
@@ -297,18 +295,13 @@ jobs:
 
       # ── Desktop app (excluded from workspace) ──────────────────────────
 
-      # macOS / Linux desktop bundling via cargo-bundle (.app / .deb).
-      # Windows uses cargo-wix instead (separate step below), because
-      # cargo-bundle's MSI support is still experimental.
+      # Linux desktop bundling via cargo-bundle (.deb); `build-macos` makes
+      # the macOS app. Windows uses cargo-wix instead (separate step below),
+      # because cargo-bundle's MSI support is still experimental.
       - name: Bundle Desktop (Linux)
         if: runner.os == 'Linux' && !matrix.cli_only
         working-directory: ferrocrypt-desktop
         run: cargo bundle --release --target ${{ matrix.target }}
-
-      # Also adds the macOS icon, with its dark look, and signs the app again.
-      - name: Bundle Desktop (macOS)
-        if: runner.os == 'macOS' && !matrix.cli_only
-        run: scripts/bundle_macos_app.sh --target ${{ matrix.target }}
 
       # Windows desktop bundling via cargo-wix (uses the WiX Toolset 3 that's
       # pre-installed on GitHub windows-latest runners). The WiX project lives
@@ -338,12 +331,6 @@ jobs:
           7z a ferrocrypt-cli-${{ matrix.target }}.zip \
             ./target/${{ matrix.target }}/release/ferrocrypt.exe
 
-      - name: Package Desktop (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          cd ferrocrypt-desktop/target/${{ matrix.target }}/release/bundle/osx
-          zip -r "$GITHUB_WORKSPACE/FerroCrypt-${{ matrix.target }}.zip" FerroCrypt.app
-
       - name: Package Desktop (linux)
         if: runner.os == 'Linux' && !matrix.cli_only
         run: cp ferrocrypt-desktop/target/${{ matrix.target }}/release/bundle/deb/*.deb FerroCrypt-${{ matrix.target }}.deb
@@ -360,6 +347,64 @@ jobs:
           path: |
             ferrocrypt-cli-${{ matrix.target }}.*
             FerroCrypt-${{ matrix.target }}.*
+
+  # Both macOS builds run in this one job, one after the other: GitHub has few
+  # macOS machines and cancels a job that waits too long for one, so a release
+  # asks for only one here. The x86_64 build is cross-compiled on the arm64
+  # machine.
+  build-macos:
+    needs: [verify, fuzz, version, large-file, package]
+    runs-on: macos-latest
+    env:
+      TARGETS: x86_64-apple-darwin aarch64-apple-darwin
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@efcb852328a9f50117170cc43094fb6f09eaf1ae # stable
+        with:
+          toolchain: stable
+          targets: ${{ env.TARGETS }}
+
+      - name: Install cargo-bundle
+        id: cargo_bundle
+        run: cargo install cargo-bundle --version ${{ env.CARGO_BUNDLE_VERSION }} --locked
+
+      # As in `build`, one target's failure does not stop the other: each loop
+      # goes on to the next target and fails the step at the end.
+      - name: Build and package CLI
+        run: |
+          failed=0
+          for target in $TARGETS; do
+            cargo build --release --target "$target" -p ferrocrypt-cli &&
+              tar czf "ferrocrypt-cli-$target.tar.gz" -C "target/$target/release" ferrocrypt ||
+              failed=1
+          done
+          exit "$failed"
+
+      # The bundle script also adds the macOS icon, with its dark look, and
+      # signs the app again.
+      - name: Bundle and package Desktop
+        if: ${{ !cancelled() && steps.cargo_bundle.outcome == 'success' }}
+        run: |
+          failed=0
+          for target in $TARGETS; do
+            scripts/bundle_macos_app.sh --target "$target" &&
+              (cd "ferrocrypt-desktop/target/$target/release/bundle/osx" &&
+                zip -r "$GITHUB_WORKSPACE/FerroCrypt-$target.zip" FerroCrypt.app) ||
+              failed=1
+          done
+          exit "$failed"
+
+      - name: Upload artifacts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ferrocrypt-apple-darwin
+          path: |
+            ferrocrypt-cli-*-apple-darwin.*
+            FerroCrypt-*-apple-darwin.*
 
   # The desktop app's Snap Store package, behind the same checks as the other
   # builds. `snap-publish` uploads it; crates.io and the GitHub release do not
@@ -414,7 +459,7 @@ jobs:
   # built every crate it publishes. cargo uploads the library first, as the CLI
   # depends on it, and waits until crates.io lists it.
   publish:
-    needs: [build, package]
+    needs: [build, build-macos, package]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # crates.io gives a token only to a job in this environment, which

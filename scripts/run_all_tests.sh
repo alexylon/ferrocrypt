@@ -322,7 +322,8 @@ fi
 # ── 8. loopback SMB share (macOS, opt in) ────────────────────────────
 # Served by Impacket, pinned to 0.13.1, because it needs no system change.
 # Its SMB2 server sometimes returns corrupted bytes, so a failure here that
-# CI's macos-smb lane does not show on the same commit may come from it.
+# CI's macOS SMB lane (in the `build` job) does not show on the same
+# commit may come from it.
 if [ "$(uname)" = Darwin ] && [ "${FERROCRYPT_GAUNTLET_SMB:-0}" = 1 ]; then
     note "smb"
     SMB_DIR=$(mktemp -d)

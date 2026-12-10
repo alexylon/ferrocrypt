@@ -1,8 +1,9 @@
 //! Filesystem-matrix smoke tests. Each test is `#[ignore = "fs-matrix"]`,
-//! so default `cargo test` skips the whole file. The matrix CI lane (see
-//! `.github/workflows/rust.yml::fs_matrix_*`) mounts a non-default
-//! filesystem (case-sensitive APFS, btrfs, exFAT, …), points
-//! `FERROCRYPT_FS_MATRIX_DIR` at the mount, and runs:
+//! so default `cargo test` skips the whole file. Each CI file-system lane
+//! (the `fs_matrix` job of `.github/workflows/rust.yml`, and on macOS its
+//! `build` job) mounts a non-default filesystem (case-sensitive APFS,
+//! btrfs, exFAT, …), points `FERROCRYPT_FS_MATRIX_DIR` at the mount, and
+//! runs:
 //!
 //! ```text
 //! cargo test --test archive_fs_matrix -- --ignored --test-threads=1 --nocapture

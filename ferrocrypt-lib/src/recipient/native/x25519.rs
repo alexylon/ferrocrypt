@@ -218,11 +218,11 @@ pub(crate) fn wrap(
     Ok(body)
 }
 
-/// An `x25519` private key ready for the slot loop: the secret scalar,
-/// wiped on drop, and the public key it yields, held once rather than
-/// computed once per recipient slot.
+/// An `x25519` private key ready for the slot loop: the secret scalar, wiped
+/// on drop, and the public key it yields, both built once rather than once
+/// per recipient slot.
 pub(crate) struct UnlockedPrivateKey {
-    secret: Zeroizing<[u8; PRIVATE_KEY_SIZE]>,
+    secret: StaticSecret,
     public_key: [u8; PUBLIC_KEY_SIZE],
 }
 
@@ -231,9 +231,11 @@ impl UnlockedPrivateKey {
     /// [`check_opened_private_key`] has confirmed that the stored public key
     /// is the one the secret yields, so it is not computed again.
     pub(crate) fn from_checked(key_pair: OpenedX25519KeyFile) -> Self {
+        let (secret, public_key) = key_pair.into_parts();
+
         Self {
-            secret: key_pair.secret,
-            public_key: *key_pair.public,
+            secret: StaticSecret::from(*secret),
+            public_key: *public_key,
         }
     }
 
@@ -241,9 +243,10 @@ impl UnlockedPrivateKey {
     /// drops. For tests that hold a secret but no key file.
     #[cfg(test)]
     pub(crate) fn from_secret(secret: Zeroizing<[u8; PRIVATE_KEY_SIZE]>) -> Self {
-        let public_key = public_key_from_secret(&secret);
-
-        Self { secret, public_key }
+        Self {
+            public_key: public_key_from_secret(&secret),
+            secret: StaticSecret::from(*secret),
+        }
     }
 }
 
@@ -285,7 +288,7 @@ pub(crate) fn unwrap(
     envelope.copy_from_slice(&body[ENVELOPE_OFFSET..]);
 
     let shared = nonzero_shared_secret(
-        &StaticSecret::from(*private_key.secret),
+        &private_key.secret,
         &PublicKey::from(ephemeral_public_key_bytes),
     )
     .ok_or(CryptoError::InvalidFormat(
@@ -408,7 +411,9 @@ pub(crate) fn open_x25519_private_key(
     key_read_limits: crate::key::limits::KeyReadLimits,
     on_event: &dyn Fn(&crate::ProgressEvent),
 ) -> Result<Zeroizing<[u8; PRIVATE_KEY_SIZE]>, CryptoError> {
-    Ok(open_x25519_key_file(path, passphrase, kdf_limit, key_read_limits, on_event)?.secret)
+    let (secret, _) =
+        open_x25519_key_file(path, passphrase, kdf_limit, key_read_limits, on_event)?.into_parts();
+    Ok(secret)
 }
 
 /// Both halves of an unlocked X25519 `private.key`.

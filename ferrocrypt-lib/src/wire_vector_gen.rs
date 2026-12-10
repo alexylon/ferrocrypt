@@ -5075,7 +5075,7 @@ fn write_x25519_mlkem768_private_key_cases(corpus: &mut Corpus, keys: &CorpusKey
         "private-key-open-x25519-mlkem768-canonical",
         &canonical,
         "private-key-pq-a",
-        Ok(opened.public.as_slice()),
+        Ok(opened.public().as_slice()),
     );
     private_key_open_case(
         corpus,
@@ -5094,7 +5094,7 @@ fn write_x25519_mlkem768_private_key_cases(corpus: &mut Corpus, keys: &CorpusKey
     let mismatched = seal_private_key_for_case(
         case_id,
         TYPE_NAME,
-        opened.secret.as_slice(),
+        opened.secret().as_slice(),
         &public_key_material(&keys.public_b),
         b"",
     );
@@ -5113,8 +5113,8 @@ fn write_x25519_mlkem768_private_key_cases(corpus: &mut Corpus, keys: &CorpusKey
     // 48-byte wrapped secret, each one byte short and one byte long:
     // validation reads them from the length fields, with each region filled to
     // match, and the unlock from a file sealed with material of that length.
-    let public = opened.public.as_slice();
-    let secret = opened.secret.as_slice();
+    let public = opened.public().as_slice();
+    let secret = opened.secret().as_slice();
     let public_long = [public, &[FILLER]].concat();
     let secret_long = [secret, &[FILLER]].concat();
     let public_condition = "private_key_x25519_mlkem768_public_material_not_1216_bytes";
@@ -6553,7 +6553,7 @@ fn write_private_key_ext_and_pair_cases(
         seal_private_key_for_case(
             case_id,
             x25519::TYPE_NAME,
-            opened.secret.as_slice(),
+            opened.secret().as_slice(),
             public_material,
             ext_bytes,
         )
@@ -6567,15 +6567,15 @@ fn write_private_key_ext_and_pair_cases(
         &seal(
             "private-key-ext-ignorable",
             &tlv_bytes(UNKNOWN_IGNORABLE_TAG, b"ignorable"),
-            opened.public.as_slice(),
+            opened.public().as_slice(),
         ),
         "private-key-a",
-        Ok(opened.public.as_slice()),
+        Ok(opened.public().as_slice()),
     );
     let critical = seal(
         "private-key-ext-unknown-critical",
         &unknown_critical_tlv_region(),
-        opened.public.as_slice(),
+        opened.public().as_slice(),
     );
     let row = private_key_open_row(
         corpus,
@@ -6594,7 +6594,7 @@ fn write_private_key_ext_and_pair_cases(
         &seal(
             "private-key-ext-malformed",
             &tlv_value_running_past_region(UNKNOWN_IGNORABLE_TAG),
-            opened.public.as_slice(),
+            opened.public().as_slice(),
         ),
         "private-key-a",
         Err(("private_key_ext_value_runs_past_region", "malformed_tlv")),
@@ -7387,12 +7387,12 @@ fn write_private_key_unlock_check_cases(
         )),
     );
 
-    let secret = opened.secret.as_slice();
+    let secret = opened.secret().as_slice();
     let unsupported = seal_private_key_for_case(
         "private-key-open-unsupported-type",
         UNSUPPORTED_KEY_TYPE,
         secret,
-        opened.public.as_slice(),
+        opened.public().as_slice(),
         b"",
     );
     let row = private_key_open_row(
@@ -7410,7 +7410,7 @@ fn write_private_key_unlock_check_cases(
 
     // Each native `x25519` length one byte short and one byte long, as the
     // validation cases above have it.
-    let public = opened.public.as_slice();
+    let public = opened.public().as_slice();
     let public_long = [public, &[FILLER]].concat();
     let secret_long = [secret, &[FILLER]].concat();
     for (case_id, secret_material, public_material, condition) in [
@@ -7648,7 +7648,7 @@ fn write_private_key_order_cases(
     let mut kdf_and_type_rules = with_private_key_region(
         canonical,
         PUBLIC_LEN_OFFSET,
-        &opened.public[..x25519::PUBLIC_KEY_SIZE - 1],
+        &opened.public()[..x25519::PUBLIC_KEY_SIZE - 1],
     );
     kdf_memory_above_max(&mut kdf_and_type_rules);
     let across_unlock_only_steps = [
@@ -7744,12 +7744,12 @@ fn write_private_key_order_cases(
     // every case here is invariant. The type's own rules cannot be broken
     // together with type support, so they have cases with both extension
     // checks; their keys hold public material a byte short.
-    let public_short = &opened.public[..x25519::PUBLIC_KEY_SIZE - 1];
+    let public_short = &opened.public()[..x25519::PUBLIC_KEY_SIZE - 1];
     let sealed_cases = [
         (
             "private-key-open-order-authentication-before-ext",
             x25519::TYPE_NAME,
-            opened.public.as_slice(),
+            opened.public().as_slice(),
             tlv_value_running_past_region(UNKNOWN_IGNORABLE_TAG),
             "private-key-a-wrong-unlock",
             "private_key_wrong_unlock_passphrase_and_ext_value_runs_past_region",
@@ -7758,7 +7758,7 @@ fn write_private_key_order_cases(
         (
             "private-key-open-order-authentication-before-critical-ext",
             x25519::TYPE_NAME,
-            opened.public.as_slice(),
+            opened.public().as_slice(),
             unknown_critical_tlv_region(),
             "private-key-a-wrong-unlock",
             "private_key_wrong_unlock_passphrase_and_ext_unknown_critical_tag",
@@ -7767,7 +7767,7 @@ fn write_private_key_order_cases(
         (
             "private-key-open-order-ext-before-type-support",
             UNSUPPORTED_KEY_TYPE,
-            opened.public.as_slice(),
+            opened.public().as_slice(),
             tlv_value_running_past_region(UNKNOWN_IGNORABLE_TAG),
             "private-key-a",
             "private_key_ext_value_runs_past_region_and_type_not_supported",
@@ -7776,7 +7776,7 @@ fn write_private_key_order_cases(
         (
             "private-key-open-order-critical-ext-before-type-support",
             UNSUPPORTED_KEY_TYPE,
-            opened.public.as_slice(),
+            opened.public().as_slice(),
             unknown_critical_tlv_region(),
             "private-key-a",
             "private_key_ext_unknown_critical_tag_and_type_not_supported",
@@ -7785,7 +7785,7 @@ fn write_private_key_order_cases(
         (
             "private-key-open-order-ext-structure-before-critical-tag",
             x25519::TYPE_NAME,
-            opened.public.as_slice(),
+            opened.public().as_slice(),
             critical_tag_then_malformed_entry(b"critical"),
             "private-key-a",
             "private_key_ext_value_runs_past_region_after_unknown_critical_tag",
@@ -7816,7 +7816,7 @@ fn write_private_key_order_cases(
         let key = seal_private_key_for_case(
             case_id,
             type_name,
-            opened.secret.as_slice(),
+            opened.secret().as_slice(),
             public_material,
             &ext_bytes,
         );
@@ -9651,12 +9651,15 @@ fn unwrap_any_slot(
                 argon2id::unwrap(body.try_into().ok()?, passphrase, None, &|_| {}).ok()
             }
             (x25519::TYPE_NAME, _, Some(OpenedKeyFile::X25519(opened))) => {
-                let private_key = x25519::UnlockedPrivateKey::from_secret(opened.secret.clone());
+                let private_key = x25519::UnlockedPrivateKey::from_secret(zeroize::Zeroizing::new(
+                    *opened.secret(),
+                ));
                 x25519::unwrap(body.try_into().ok()?, &private_key).ok()
             }
             (x25519_mlkem768::TYPE_NAME, _, Some(OpenedKeyFile::X25519MlKem768(opened))) => {
-                let private_key =
-                    x25519_mlkem768::UnlockedPrivateKey::from_seed(opened.secret.clone());
+                let private_key = x25519_mlkem768::UnlockedPrivateKey::from_seed(
+                    zeroize::Zeroizing::new(*opened.secret()),
+                );
                 x25519_mlkem768::unwrap(body.try_into().ok()?, &private_key).ok()
             }
             _ => None,

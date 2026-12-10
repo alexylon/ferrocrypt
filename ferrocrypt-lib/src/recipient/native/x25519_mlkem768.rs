@@ -197,6 +197,7 @@ pub(crate) fn wrap(
 /// decapsulation key, which wipes the seed it holds on drop, and the public
 /// key the seed yields, held once rather than computed once per recipient
 /// slot.
+///
 /// The `x-wing` crate keeps only the seed, so each decapsulation expands it
 /// again into the ML-KEM-768 and X25519 secret keys.
 pub(crate) struct UnlockedPrivateKey {
@@ -210,9 +211,11 @@ impl UnlockedPrivateKey {
     /// that the stored public key is the one the seed yields, so it is not
     /// computed again.
     pub(crate) fn from_checked(key_pair: OpenedX25519MlKem768KeyFile) -> Self {
+        let (seed, public_key) = key_pair.into_parts();
+
         Self {
-            decapsulation_key: DecapsulationKeyRejectNonContrib::new((&*key_pair.secret).into()),
-            public_key: *key_pair.public,
+            decapsulation_key: DecapsulationKeyRejectNonContrib::new((&*seed).into()),
+            public_key: *public_key,
         }
     }
 
@@ -690,8 +693,8 @@ mod tests {
     fn check_opened_private_key_accepts_a_matching_pair() {
         let (secret, public) = keypair();
         let checked = check_opened_private_key(opened(TYPE_NAME, &*secret, &public)).unwrap();
-        assert_eq!(*checked.secret, *secret);
-        assert_eq!(*checked.public, public);
+        assert_eq!(*checked.secret(), *secret);
+        assert_eq!(*checked.public(), public);
     }
 
     #[test]

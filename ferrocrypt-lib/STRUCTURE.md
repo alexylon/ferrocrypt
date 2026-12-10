@@ -149,6 +149,7 @@ ferrocrypt-lib/src/
 │   └── native/
 │       ├── mod.rs
 │       ├── argon2id.rs
+│       ├── checked_key_pair.rs
 │       ├── x25519.rs
 │       └── x25519_mlkem768.rs
 │
@@ -734,7 +735,7 @@ It contains:
 
 It does not own the generic `private.key` binary layout. Generic private-key file structure belongs to `key/private.rs`.
 
-`recipient/native/mod.rs` dispatches on `KeyType`, the registry of key types both key-file readers share: key-pair generation (`generate_keypair`), the `private.key` unlock (`open_key_file`, which reads and unlocks the file and hands the result to the matching type's `check_opened_private_key`), and the structural validator (`validate_private_key_shape`, which takes the public-key and wrapped-secret sizes from the type the file names). A key type added there reaches key generation, both `private.key` readers, and the `public.key` reader together, so no release can accept a public key it cannot decrypt with. It also holds what the schemes share: the `FORMAT.md` §8 checks on an unlocked key (`check_opened_key_pair`, given each type's sizes and public-key derivation), the fixed-length body backstop (`fixed_body`), and the writer error for an unusable recipient key (`invalid_recipient_public_key`).
+`recipient/native/mod.rs` dispatches on `KeyType`, the registry of key types both key-file readers share: key-pair generation (`generate_keypair`), the `private.key` unlock (`open_key_file`, which reads and unlocks the file and hands the result to the matching type's `check_opened_private_key`), and the structural validator (`validate_private_key_shape`, which takes the public-key and wrapped-secret sizes from the type the file names). A key type added there reaches key generation, both `private.key` readers, and the `public.key` reader together, so no release can accept a public key it cannot decrypt with. It also holds what the schemes share: the fixed-length body backstop (`fixed_body`) and the writer error for an unusable recipient key (`invalid_recipient_public_key`). Its private submodule `checked_key_pair.rs` holds the `FORMAT.md` §8 checks on an unlocked key (`check_opened_key_pair`, given each type's sizes and public-key derivation) and the value they produce, `CheckedKeyPair`, from which both public-key types build the key the slot loop uses. Its fields are private to that file, so those checks are the only code that can create one.
 
 ### 5.6 `recipient/native/x25519_mlkem768.rs`
 
@@ -1514,6 +1515,7 @@ Each security-sensitive concern has exactly one owner.
 | X25519 recipient body semantics | `recipient/native/x25519.rs` |
 | X-Wing recipient body semantics | `recipient/native/x25519_mlkem768.rs` |
 | Key-type dispatch (generation, `private.key` unlock and validation) | `recipient/native/mod.rs` |
+| `private.key` checks every native key type shares (`FORMAT.md` §8) | `recipient/native/checked_key_pair.rs` |
 | Public recipient string format | `key/public.rs` |
 | Private key binary format | `key/private.rs` |
 | Key-file filesystem helpers | `key/files.rs` |

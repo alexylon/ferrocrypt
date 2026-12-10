@@ -20,8 +20,11 @@
 //! validator, so a key type both readers support is wired through each.
 
 pub mod argon2id;
+mod checked_key_pair;
 pub mod x25519;
 pub mod x25519_mlkem768;
+
+pub(crate) use checked_key_pair::{CheckedKeyPair, check_opened_key_pair};
 
 use zeroize::Zeroizing;
 
@@ -86,8 +89,8 @@ impl OpenedKeyFile {
     /// against the secret (`FORMAT.md` §8).
     pub(crate) fn into_public_material(self) -> PublicKeyMaterial {
         match self {
-            Self::X25519(opened) => PublicKeyMaterial::X25519(*opened.public),
-            Self::X25519MlKem768(opened) => PublicKeyMaterial::X25519MlKem768(opened.public),
+            Self::X25519(opened) => PublicKeyMaterial::X25519(*opened.into_public()),
+            Self::X25519MlKem768(opened) => PublicKeyMaterial::X25519MlKem768(opened.into_public()),
         }
     }
 }
@@ -172,55 +175,6 @@ pub(crate) fn open_key_file(
             type_name: opened.type_name,
         }),
     }
-}
-
-/// Both halves of an unlocked `private.key` that [`check_opened_key_pair`]
-/// has checked against each other.
-pub(crate) struct CheckedKeyPair<const SECRET_SIZE: usize, const PUBLIC_SIZE: usize> {
-    pub secret: Zeroizing<[u8; SECRET_SIZE]>,
-    pub public: Box<[u8; PUBLIC_SIZE]>,
-}
-
-/// Applies the `FORMAT.md` §8 rules every native key type shares to an
-/// unlocked `private.key`: it names `key_type`, its `public_material` is
-/// `PUBLIC_SIZE` bytes and its `secret_material` `SECRET_SIZE` bytes, and
-/// the stored public key is the one `public_key_from_secret` computes. AEAD
-/// authentication cannot catch a writer that sealed a secret with a public
-/// key it does not yield; this check does, before the secret is ever used.
-///
-/// # Errors
-///
-/// - [`CryptoError::UnsupportedKeyType`] when the key is of another type.
-/// - [`FormatDefect::MalformedPrivateKey`] for a wrong length of either
-///   half, or a stored public key the secret does not yield.
-pub(crate) fn check_opened_key_pair<const SECRET_SIZE: usize, const PUBLIC_SIZE: usize>(
-    opened: OpenedPrivateKey,
-    key_type: KeyType,
-    public_key_from_secret: impl FnOnce(&[u8; SECRET_SIZE]) -> [u8; PUBLIC_SIZE],
-) -> Result<CheckedKeyPair<SECRET_SIZE, PUBLIC_SIZE>, CryptoError> {
-    if opened.type_name != key_type.type_name() {
-        return Err(CryptoError::UnsupportedKeyType {
-            type_name: opened.type_name,
-        });
-    }
-
-    let malformed = || CryptoError::InvalidFormat(FormatDefect::MalformedPrivateKey);
-    let public: Box<[u8; PUBLIC_SIZE]> = opened
-        .public_material
-        .into_boxed_slice()
-        .try_into()
-        .map_err(|_| malformed())?;
-    if opened.secret_material.len() != SECRET_SIZE {
-        return Err(malformed());
-    }
-
-    let mut secret = Zeroizing::new([0u8; SECRET_SIZE]);
-    secret.copy_from_slice(&opened.secret_material);
-    if public_key_from_secret(&secret) != *public {
-        return Err(malformed());
-    }
-
-    Ok(CheckedKeyPair { secret, public })
 }
 
 /// Validates the structural shape of a `private.key` file and returns the key

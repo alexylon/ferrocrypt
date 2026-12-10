@@ -187,6 +187,7 @@ pub(crate) fn encrypt<R: RecipientScheme>(
     if recipients.is_empty() {
         return Err(CryptoError::EmptyRecipientList);
     }
+
     let recipient_type = R::RECIPIENT_TYPE;
     let mixing_rule = recipient_type.mixing_rule();
     if mixing_rule.requires_single_entry() && recipients.len() > 1 {
@@ -682,6 +683,7 @@ fn check_mode_matches_scheme<I: DecryptionCredential>(
     if mode == expected {
         return Ok(());
     }
+
     Err(CryptoError::DecryptorModeMismatch {
         expected,
         found: mode,

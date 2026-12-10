@@ -2086,7 +2086,7 @@ fn write_post_quantum_cases(plaintext: &Path, cases: &Path, keys: &Path) -> Vec<
     };
     let other_public = public_key("pq-b").material().as_bytes().to_vec();
     let mismatched = crate::key::private::seal_private_key(
-        opened.secret.as_slice(),
+        opened.secret().as_slice(),
         TYPE_NAME,
         &other_public,
         &[],

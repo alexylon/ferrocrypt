@@ -4,6 +4,8 @@ All notable changes to FerroCrypt are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-10
+
 ### Changed
 - **The desktop app's icon has a slightly darker top, so the shield stands out more sharply.** The bottom of its background is unchanged.
 - **`ferrocrypt decrypt` refuses a private key of the wrong type before it asks for the key's passphrase.** Before, an X25519 key given for a post-quantum file, or the reverse, ran the slow unlock and then reported no matching recipient.

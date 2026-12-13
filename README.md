@@ -23,8 +23,8 @@ Choose how to protect your data:
   matching private key and its password. The command line and library can
   encrypt one file for several recipients; any one of them can decrypt it.
   Since version 0.5.0, FerroCrypt supports post-quantum key pairs (ML-KEM-768
-  with X25519): files encrypted to one stay secret even if a future quantum
-  computer breaks X25519. The desktop app always creates them; the command line
+  with X25519): files encrypted using these keys remain secure even if a future 
+  quantum computer breaks X25519. The desktop app always creates them; the command line
   creates them with `keygen -t x25519-mlkem768`.
 
 Encryption leaves the original files in place. File contents are processed in

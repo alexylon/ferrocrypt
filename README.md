@@ -16,10 +16,16 @@ Windows.
 Choose how to protect your data:
 
 - **Password:** use the same password to encrypt and decrypt. The command line
-  and library call this a *passphrase*.
+  and library call this a *passphrase*. Password encryption is already
+  post-quantum safe: future quantum computers threaten only classical key pairs.
+  Its strength depends on the password.
 - **Key pair:** encrypt with a recipient's public key. Decryption requires the
   matching private key and its password. The command line and library can
   encrypt one file for several recipients; any one of them can decrypt it.
+  Since version 0.5.0, FerroCrypt supports post-quantum key pairs (ML-KEM-768
+  with X25519): files encrypted to one stay secret even if a future quantum
+  computer breaks X25519. The desktop app always creates them; the command line
+  creates them with `keygen -t x25519-mlkem768`.
 
 Encryption leaves the original files in place. File contents are processed in
 chunks, so an entire file does not need to fit in memory. Password processing
@@ -405,6 +411,10 @@ security guarantees and their assumptions.
   FerroCrypt has no password reset. Public-key fingerprints need verification
   through a trusted channel; a valid public key alone does not establish its
   owner's identity.
+- **Post-quantum protection:** FerroCrypt supports post-quantum encryption.
+  Files encrypted with a password or to a post-quantum key pair stay secret
+  even if a future quantum computer breaks X25519. For files that must stay
+  secret for many years, choose a post-quantum key pair, not an X25519 one.
 - **Integrity and identity:** file headers are verified before decryption
   releases any plaintext, and file contents are checked as they are decrypted.
   This detects modification but does not prove who sent a file or whether it is

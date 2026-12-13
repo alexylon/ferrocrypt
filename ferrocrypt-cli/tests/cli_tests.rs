@@ -2949,7 +2949,13 @@ fn test_cli_help_shows_format_primitives() {
         .expect("--help");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    for token in ["Argon2id", "XChaCha20-Poly1305", "X25519"] {
+    for token in [
+        "Argon2id",
+        "XChaCha20-Poly1305",
+        "X25519",
+        "post-quantum",
+        "ML-KEM-768",
+    ] {
         assert!(
             stdout.contains(token),
             "long_about should mention {token}, got:\n{stdout}"
@@ -3023,6 +3029,27 @@ fn test_cli_subcommand_help_keygen() {
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("--output-dir"));
+}
+
+/// Both help forms of `keygen` say which key type is post-quantum.
+#[test]
+fn test_cli_keygen_help_names_the_post_quantum_key_type() {
+    for flag in ["-h", "--help"] {
+        let output = cli_command(&get_binary_path())
+            .args(["keygen", flag])
+            .output()
+            .expect("keygen help");
+
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+
+        for token in ["x25519-mlkem768", "post-quantum"] {
+            assert!(
+                stdout.contains(token),
+                "keygen {flag} should mention {token}, got:\n{stdout}"
+            );
+        }
+    }
 }
 
 #[test]

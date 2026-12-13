@@ -7,14 +7,14 @@ edition = "2021"
 # `msrv-cli` CI lane. The library crate stays at 1.87.
 rust-version = "1.89"
 
-description = "Command-line interface for FerroCrypt (installs the 'ferrocrypt' binary)."
+description = "Command-line interface for FerroCrypt. Encrypt files and folders with a passphrase or a key pair, including post-quantum. Installs the 'ferrocrypt' binary."
 authors = ["Alexander Alexandrov"]
 license = "GPL-3.0-only"
 readme = "../README.md"
 repository = "https://github.com/alexylon/ferrocrypt"
 homepage = "https://ferrocrypt.app"
 documentation = "https://docs.rs/ferrocrypt-cli"
-keywords = ["cryptography", "encryption", "cli"]
+keywords = ["cryptography", "encryption", "post-quantum", "cli"]
 categories = ["command-line-utilities", "cryptography"]
 publish = true
 

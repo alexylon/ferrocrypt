@@ -49,6 +49,26 @@ first-party audits by this project, so a passing `cargo vet` run means the
 configured supply-chain policy is satisfied; it is not an independent audit
 of each cryptographic dependency by the FerroCrypt project.
 
+## Post-quantum encryption
+
+FerroCrypt supports post-quantum encryption, with a passphrase and with
+a key pair:
+
+- **Passphrase encryption is already post-quantum safe.** It uses no
+  public-key algorithm, so future quantum computers do not threaten it.
+  Its strength depends on the passphrase.
+- **Key pairs can be post-quantum since version 0.5.0.** A post-quantum
+  key pair (`x25519-mlkem768`) combines ML-KEM-768 with X25519, so a
+  file encrypted to it stays secret even if a future quantum computer
+  breaks X25519. The desktop app always creates post-quantum key pairs.
+  The command line creates one with
+  `ferrocrypt keygen -t x25519-mlkem768`, and the library with
+  `KeyType::X25519MlKem768`.
+
+X25519 key pairs, the default of the command line and the library, do
+not have this protection. Choose a post-quantum key pair for files that
+must stay secret for many years.
+
 ## Stored formats
 
 The current stored formats are `.fcr` outer-container version `0x01`,

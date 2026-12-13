@@ -69,7 +69,7 @@
 
         <Package Id='*'
             Keywords='Installer'
-            Description='Desktop application for FerroCrypt — passphrase and public-key file/directory encryption.'
+            Description='Desktop application for FerroCrypt — passphrase and public-key file/directory encryption, including post-quantum.'
             Manufacturer='Alexander Alexandrov'
             InstallerVersion='450'
             Languages='1033'

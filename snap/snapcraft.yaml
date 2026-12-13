@@ -6,15 +6,19 @@ description: |
 
   Choose how to protect your data:
 
-  - Password: use the same password to encrypt and decrypt.
+  - Password: use the same password to encrypt and decrypt. Password
+    encryption is already post-quantum safe; its strength depends on the
+    password.
   - Key pair: encrypt with a recipient's public key. Decryption requires the
-    matching private key and its password. The app can also create key pairs.
+    matching private key and its password. The app creates post-quantum key
+    pairs (ML-KEM-768 with X25519): files encrypted to one stay secret even
+    if a future quantum computer breaks X25519.
 
   FerroCrypt uses standard, widely reviewed cryptography: XChaCha20-Poly1305
-  encryption, Argon2id for passwords, X25519 for key pairs, and HKDF and HMAC
-  with SHA3-256. Any change to an encrypted file is detected when you decrypt
-  it. The file format is openly documented, and the source code is published
-  under the GPL-3.0 license.
+  encryption, Argon2id for passwords, X25519 and ML-KEM-768 for key pairs,
+  and HKDF and HMAC with SHA3-256. Any change to an encrypted file is detected
+  when you decrypt it. The file format is openly documented, and the source
+  code is published under the GPL-3.0 license.
 
   FerroCrypt runs on Linux, macOS, and Windows, as a desktop app and a
   command-line tool. A file encrypted on one system decrypts on the others.

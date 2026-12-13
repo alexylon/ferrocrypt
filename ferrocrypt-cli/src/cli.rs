@@ -72,6 +72,11 @@ const BINARY_NAME: &str = env!("CARGO_BIN_NAME");
 const INTERACTIVE_PROMPT: &str = concat!(env!("CARGO_BIN_NAME"), "> ");
 const SUBCOMMAND_HELP: &str = "encrypt (enc), decrypt (dec), keygen (gen), fingerprint (fp)";
 
+/// Summary line of `-h`. The crate description, which crates.io shows,
+/// contains this sentence; a test checks that.
+const ABOUT: &str =
+    "Encrypt files and folders with a passphrase or a key pair, including post-quantum";
+
 // Shared by both double-encrypt refusal paths (no TTY and interactive decline)
 // so they report the same wording and the same override hint.
 const DOUBLE_ENCRYPT_REFUSAL: &str = "Refusing to encrypt an existing FerroCrypt file; \
@@ -127,13 +132,13 @@ impl From<KeyTypeArg> for KeyType {
 #[command(
     author,
     version,
-    about,
+    about = ABOUT,
     long_about = "\
 Command-line interface for FerroCrypt.
 
 File format and primitives:
   Passphrase: Argon2id -> HKDF-SHA3-256 -> XChaCha20-Poly1305
-  Public-key: X25519 ECDH or X-Wing (ML-KEM-768 + X25519)
+  Public-key: X25519 ECDH, or post-quantum X-Wing (ML-KEM-768 + X25519)
               -> HKDF-SHA3-256 -> XChaCha20-Poly1305",
     after_help = "\
 Examples:
@@ -441,7 +446,7 @@ pub enum CliCommand {
             value_name = "TYPE",
             value_enum,
             default_value_t = KeyTypeArg::X25519,
-            help = "Kind of key pair"
+            help = "Kind of key pair; x25519-mlkem768 is post-quantum"
         )]
         key_type: KeyTypeArg,
     },
@@ -1435,6 +1440,13 @@ mod tests {
             std::process::id()
         ));
         shell_words::quote(&path.to_string_lossy()).into_owned()
+    }
+
+    /// The crate description contains the `-h` summary, so the two texts
+    /// cannot drift apart.
+    #[test]
+    fn crate_description_contains_the_help_summary() {
+        assert!(env!("CARGO_PKG_DESCRIPTION").contains(ABOUT));
     }
 
     #[test]

@@ -8,6 +8,13 @@
 //! API exposes this through [`Encryptor`] and [`Decryptor`] rather than through
 //! low-level cryptographic building blocks.
 //!
+//! A file is encrypted with a passphrase or to public keys. Passphrase
+//! encryption is already post-quantum safe: future quantum computers threaten
+//! only classical key pairs. Its strength depends on the passphrase.
+//! FerroCrypt supports post-quantum key pairs ([`KeyType::X25519MlKem768`],
+//! ML-KEM-768 with X25519): files encrypted to one stay confidential even if
+//! a future quantum computer breaks X25519.
+//!
 //! ## Design goals
 //!
 //! - **Recipient-oriented encryption**: passphrases and public keys are native
@@ -82,6 +89,21 @@
 //! # fn main() { run().unwrap(); }
 //! ```
 //!
+//! For a post-quantum key pair, replace step 1 with [`KeyPairGenerator`]; the
+//! other steps stay the same:
+//!
+//! ```rust,no_run
+//! use ferrocrypt::{CryptoError, KeyPairGenerator, KeyType, Passphrase};
+//!
+//! # fn run() -> Result<(), CryptoError> {
+//! let keys = KeyPairGenerator::with_passphrase(Passphrase::new("my-key-pass"))
+//!     .key_type(KeyType::X25519MlKem768)
+//!     .write("./keys", |ev| eprintln!("{ev}"))?;
+//! println!("Fingerprint: {}", keys.fingerprint);
+//! # Ok(()) }
+//! # fn main() { run().unwrap(); }
+//! ```
+//!
 //! ## Choosing a recipient path
 //!
 //! - **Passphrase recipient**: use [`Encryptor::with_passphrase`] when the
@@ -91,10 +113,9 @@
 //!   [`Encryptor::with_public_keys`] when the sender should encrypt to one or
 //!   more public recipient keys. Decryption requires a matching [`PrivateKey`]
 //!   file and that key file's passphrase. This does not authenticate the sender.
-//!   A key pair is classical X25519 by default; [`KeyPairGenerator::key_type`]
-//!   with [`KeyType::X25519MlKem768`] makes a hybrid post-quantum one, whose
-//!   files stay confidential even against a future quantum computer. One file
-//!   takes recipients of one [`KeyType`] only.
+//!   [`KeyPairGenerator::key_type`] chooses the key type of a new pair (X25519
+//!   by default, [`KeyType::X25519MlKem768`] for post-quantum). One file takes
+//!   recipients of one [`KeyType`] only.
 //!
 //! ## Format compatibility
 //!

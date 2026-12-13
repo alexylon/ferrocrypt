@@ -179,6 +179,13 @@ Breaking a primitive, compromising the random generator, substituting the
 running binary or its dependencies, or obtaining a credential by another
 channel is outside FerroCrypt's protection.
 
+Post-quantum protection is the one exception. A file encrypted with a
+passphrase, or to post-quantum (x25519-mlkem768) public keys, MUST stay
+confidential under TM-01 against an attacker who can break X25519, as a large
+quantum computer is expected to, including one who recorded the file earlier.
+A file encrypted to classical X25519 public keys does not have that
+protection.
+
 ### TM-11 — Host integrity
 
 **FerroCrypt MUST assume that its own process, kernel, and trusted hardware are

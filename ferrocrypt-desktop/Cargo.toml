@@ -2,7 +2,7 @@
 name = "ferrocrypt-desktop"
 version = "0.5.1"
 edition = "2021"
-description = "Desktop application for FerroCrypt — passphrase and public-key file/directory encryption."
+description = "Desktop application for FerroCrypt — passphrase and public-key file/directory encryption, including post-quantum."
 authors = ["Alexander Alexandrov"]
 license = "GPL-3.0-only"
 publish = false
@@ -77,6 +77,13 @@ icon = ["assets/app-icon/ferrocrypt-light-512.png"]
 resources = ["fonts/OFL.txt"]
 category = "Developer Tool"
 short_description = "FerroCrypt desktop app"
+# The description the Linux package shows under its one-line summary.
+long_description = """
+FerroCrypt encrypts files and folders into a single .fcr file, with a
+password or a key pair. The app creates post-quantum key pairs (ML-KEM-768
+with X25519): files encrypted to one stay secret even if a future quantum
+computer breaks X25519.
+"""
 
 # macOS-specific
 osx_minimum_system_version = "12.0"
